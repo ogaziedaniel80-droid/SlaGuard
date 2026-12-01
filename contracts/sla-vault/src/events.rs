@@ -1,0 +1,118 @@
+use soroban_sdk::{contractevent, Address, Env};
+
+#[contractevent(topics = ["sla", "new"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlaCreated {
+    #[topic]
+    pub sla_id: u64,
+    pub provider: Address,
+    pub client: Address,
+    pub collateral: i128,
+    pub rebate_bps_per_unit: u32,
+    pub start_time: u64,
+    pub end_time: u64,
+}
+
+#[contractevent(topics = ["sla", "topup"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CollateralToppedUp {
+    #[topic]
+    pub sla_id: u64,
+    pub amount: i128,
+    pub new_collateral: i128,
+}
+
+#[contractevent(topics = ["sla", "rebate"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebateDisbursed {
+    #[topic]
+    pub sla_id: u64,
+    pub client: Address,
+    pub breach_units: u32,
+    pub observed_value: i64,
+    pub nonce: u64,
+    pub payout: i128,
+    pub fee: i128,
+    pub total_rebated: i128,
+}
+
+#[contractevent(topics = ["sla", "release"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CollateralReleased {
+    #[topic]
+    pub sla_id: u64,
+    pub provider: Address,
+    pub released_amount: i128,
+    pub total_rebated: i128,
+}
+
+pub fn emit_sla_created(
+    env: &Env,
+    sla_id: u64,
+    provider: &Address,
+    client: &Address,
+    collateral: i128,
+    rebate_bps_per_unit: u32,
+    start_time: u64,
+    end_time: u64,
+) {
+    SlaCreated {
+        sla_id,
+        provider: provider.clone(),
+        client: client.clone(),
+        collateral,
+        rebate_bps_per_unit,
+        start_time,
+        end_time,
+    }
+    .publish(env);
+}
+
+pub fn emit_collateral_topped_up(env: &Env, sla_id: u64, amount: i128, new_collateral: i128) {
+    CollateralToppedUp {
+        sla_id,
+        amount,
+        new_collateral,
+    }
+    .publish(env);
+}
+
+pub fn emit_rebate_disbursed(
+    env: &Env,
+    sla_id: u64,
+    client: &Address,
+    breach_units: u32,
+    observed_value: i64,
+    nonce: u64,
+    payout: i128,
+    fee: i128,
+    total_rebated: i128,
+) {
+    RebateDisbursed {
+        sla_id,
+        client: client.clone(),
+        breach_units,
+        observed_value,
+        nonce,
+        payout,
+        fee,
+        total_rebated,
+    }
+    .publish(env);
+}
+
+pub fn emit_collateral_released(
+    env: &Env,
+    sla_id: u64,
+    provider: &Address,
+    released_amount: i128,
+    total_rebated: i128,
+) {
+    CollateralReleased {
+        sla_id,
+        provider: provider.clone(),
+        released_amount,
+        total_rebated,
+    }
+    .publish(env);
+}

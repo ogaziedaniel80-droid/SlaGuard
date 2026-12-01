@@ -1,0 +1,28 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    env_file:
+      - .env.example
+    environment:
+      PORT: "4020"
+      DB_PATH: "/data/slaguard.db"
+    ports:
+      - "4020:4020"
+    volumes:
+      - slaguard_data:/data
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    depends_on:
+      - api
+    ports:
+      - "5173:80"
+    restart: unless-stopped
+
+volumes:
+  slaguard_data:

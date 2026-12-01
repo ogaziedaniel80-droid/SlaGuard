@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, Layers, PlusCircle, Shield, Terminal, Wallet } from "lucide-react";
+import { CreateSlaForm } from "./components/CreateSlaForm.tsx";
+import { RebateExplorer } from "./components/RebateExplorer.tsx";
+import { SlaPortfolio } from "./components/SlaPortfolio.tsx";
+import { TelemetrySimulator } from "./components/TelemetrySimulator.tsx";
 import {
   api,
   type ChainEvent,
@@ -11,6 +15,8 @@ import {
 import { connectStellarWallet, shortAddress, type ConnectedWallet } from "./lib/wallet.ts";
 
 type Tab = "portfolio" | "create" | "simulator" | "explorer";
+
+const DEFAULT_WALLET = "GPROVIDERCLOUD1SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("portfolio");
@@ -56,11 +62,6 @@ export default function App() {
     { id: "simulator", label: "Telemetry Breach Simulator", icon: Terminal },
     { id: "explorer", label: "Rebates & Events", icon: Layers },
   ];
-
-  void oracles;
-  void slas;
-  void rebates;
-  void events;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -123,9 +124,34 @@ export default function App() {
             API connection notice: {error}
           </div>
         )}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-300">
-          View: <strong className="text-white">{tab}</strong>
-        </div>
+
+        {tab === "portfolio" && (
+          <SlaPortfolio
+            stats={stats}
+            slas={slas}
+            onChanged={refreshAll}
+            onGoSimulator={() => setTab("simulator")}
+          />
+        )}
+
+        {tab === "create" && (
+          <CreateSlaForm
+            oracles={oracles}
+            walletAddress={wallet?.address ?? DEFAULT_WALLET}
+            onCreated={async () => {
+              await refreshAll();
+              setTab("portfolio");
+            }}
+          />
+        )}
+
+        {tab === "simulator" && (
+          <TelemetrySimulator slas={slas} onBreachSettled={refreshAll} />
+        )}
+
+        {tab === "explorer" && (
+          <RebateExplorer rebates={rebates} events={events} />
+        )}
       </main>
     </div>
   );

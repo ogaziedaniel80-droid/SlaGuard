@@ -1,0 +1,31 @@
+{
+  "name": "@slaguard/sdk",
+  "version": "0.1.0",
+  "description": "SlaGuard 80-byte Ed25519 breach attestation codec, pro-rata rebate math, and Soroban builders",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./soroban": {
+      "types": "./dist/soroban.d.ts",
+      "import": "./dist/soroban.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@noble/ed25519": "^2.2.3",
+    "@stellar/stellar-sdk": "^17.4.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

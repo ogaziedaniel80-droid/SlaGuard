@@ -1,5 +1,5 @@
 import { generateOracleKeypair, signBreachAttestation } from "@slaguard/sdk";
-import { nativeToScVal, xdr } from "@stellar/stellar-sdk";
+import { Keypair, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { decodeSorobanEvent } from "../src/indexer.js";
 import { buildServer, type BuiltServer } from "../src/server.js";
@@ -36,8 +36,8 @@ describe("SlaGuard API & Telemetry Oracle", () => {
       url: "/api/slas",
       payload: {
         title: "Test Cloud 99.9% SLA",
-        provider: "GPROVIDER123",
-        client: "GCLIENT123",
+        provider: Keypair.random().publicKey(),
+        client: Keypair.random().publicKey(),
         oracleId: oracle.id,
         metricType: "CloudUptime",
         thresholdLabel: ">= 99.9%",
@@ -155,5 +155,99 @@ describe("SlaGuard API & Telemetry Oracle", () => {
     });
     expect(decoded.eventType).toBe("sla:rebate:1");
     expect(decoded.payload).toEqual({ payout: "990000" });
+  });
+
+  it("enforces Stellar StrKey validation, API key auth, demo gating, and telemetry ingest", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      apiKey: "secret-test-key",
+      enableDemoEndpoints: false,
+      seedDemo: true,
+    });
+    const { app } = srv;
+
+    // Missing API key -> 401
+    const unauth = await app.inject({
+      method: "POST",
+      url: "/api/slas",
+      payload: {},
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    // Invalid Stellar address -> 400
+    const badAddr = await app.inject({
+      method: "POST",
+      url: "/api/slas",
+      headers: { "x-api-key": "secret-test-key" },
+      payload: {
+        title: "Invalid Address SLA",
+        provider: "GPROVIDER_NOT_VALID",
+        client: Keypair.random().publicKey(),
+        oracleId: 1,
+        metricType: "CloudUptime",
+        thresholdLabel: ">= 99.95%",
+        thresholdBps: 9995,
+        rebateBpsPerUnit: 500,
+        collateralStroops: "10000000",
+        durationDays: 30,
+      },
+    });
+    expect(badAddr.statusCode).toBe(400);
+
+    // Demo simulate-breach blocked when enableDemoEndpoints=false -> 403
+    const simBlocked = await app.inject({
+      method: "POST",
+      url: "/api/slas/1/simulate-breach",
+      headers: { "x-api-key": "secret-test-key" },
+      payload: { breachUnits: 1, observedValue: "9800" },
+    });
+    expect(simBlocked.statusCode).toBe(403);
+
+    // forceEnd blocked when enableDemoEndpoints=false -> 403
+    const forceBlocked = await app.inject({
+      method: "POST",
+      url: "/api/slas/1/release",
+      headers: { "x-api-key": "secret-test-key" },
+      payload: { forceEnd: true },
+    });
+    expect(forceBlocked.statusCode).toBe(403);
+
+    // Telemetry ingest within threshold -> breached: false
+    const healthy = await app.inject({
+      method: "POST",
+      url: "/api/telemetry/ingest",
+      headers: { "x-api-key": "secret-test-key" },
+      payload: { slaId: 1, observedValue: "9999", breachUnits: 1 },
+    });
+    expect(healthy.statusCode).toBe(200);
+    expect(healthy.json().breached).toBe(false);
+
+    // Telemetry ingest breaching threshold -> breached: true & rebate disbursed
+    const breached = await app.inject({
+      method: "POST",
+      url: "/api/telemetry/ingest",
+      headers: { "x-api-key": "secret-test-key" },
+      payload: { slaId: 1, observedValue: "9850", breachUnits: 1 },
+    });
+    expect(breached.statusCode).toBe(200);
+    expect(breached.json().breached).toBe(true);
+    expect(breached.json().rebate.sla_id).toBe(1);
+
+    // /api/tx/create-sla returns 400 when SLA_VAULT_CONTRACT_ID is unset
+    const txNoContract = await app.inject({
+      method: "POST",
+      url: "/api/tx/create-sla",
+      payload: {
+        provider: Keypair.random().publicKey(),
+        client: Keypair.random().publicKey(),
+        oracleId: 1,
+        metricType: "CloudUptime",
+        thresholdBps: 9995,
+        rebateBpsPerUnit: 500,
+        collateralStroops: "10000000",
+        durationDays: 30,
+      },
+    });
+    expect(txNoContract.statusCode).toBe(400);
   });
 });

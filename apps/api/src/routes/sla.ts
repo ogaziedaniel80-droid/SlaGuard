@@ -5,11 +5,34 @@ import {
   verifyBreachAttestation,
   type SignedBreachAttestation,
 } from "@slaguard/sdk";
-import type { FastifyInstance } from "fastify";
+import {
+  buildCancelSlaTx,
+  buildCreateSlaTx,
+  buildRegisterOracleTx,
+  buildReleaseCollateralTx,
+  buildSubmitBreachTx,
+  buildTopUpCollateralTx,
+  isValidStellarAddress,
+  submitSignedTx,
+} from "@slaguard/sdk/soroban";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AppConfig } from "../config.js";
 import type { SlaRow, SlaStore } from "../db.js";
 import type { SorobanIndexer } from "../indexer.js";
+import { TelemetryOracleWorker, isThresholdBreached } from "../telemetry.js";
+
+const StellarAddressSchema = z
+  .string()
+  .refine(isValidStellarAddress, { message: "Invalid Stellar address" });
+
+const MetricTypeSchema = z.enum(["CloudUptime", "FreightDelivery", "ColdChainTemp"]);
+const METRIC_TYPE_INDEX: Record<z.infer<typeof MetricTypeSchema>, number> = {
+  CloudUptime: 0,
+  FreightDelivery: 1,
+  ColdChainTemp: 2,
+};
 
 const CreateOracleSchema = z.object({
   name: z.string().min(2).max(80),
@@ -19,10 +42,10 @@ const CreateOracleSchema = z.object({
 
 const CreateSlaSchema = z.object({
   title: z.string().min(3).max(120),
-  provider: z.string().min(4),
-  client: z.string().min(4),
+  provider: StellarAddressSchema,
+  client: StellarAddressSchema,
   oracleId: z.number().int().positive(),
-  metricType: z.enum(["CloudUptime", "FreightDelivery", "ColdChainTemp"]),
+  metricType: MetricTypeSchema,
   thresholdLabel: z.string().min(2).max(80),
   thresholdBps: z.number().int().positive().default(9990),
   rebateBpsPerUnit: z.number().int().min(1).max(10_000),
@@ -47,7 +70,67 @@ const SimulateBreachSchema = z.object({
   observedValue: z.string().regex(/^-?\d+$/).default("9850"),
 });
 
-async function processAttestation(
+const TelemetryIngestSchema = z.object({
+  slaId: z.number().int().positive(),
+  observedValue: z.string().regex(/^-?\d+$/),
+  breachUnits: z.number().int().min(1).max(100).default(1),
+});
+
+const TxCreateSlaSchema = z.object({
+  provider: StellarAddressSchema,
+  client: StellarAddressSchema,
+  oracleId: z.number().int().positive(),
+  metricType: MetricTypeSchema,
+  thresholdBps: z.number().int().positive(),
+  rebateBpsPerUnit: z.number().int().min(1).max(10_000),
+  collateralStroops: z.string().regex(/^\d+$/),
+  startTime: z.number().int().positive().optional(),
+  durationDays: z.number().int().min(1).max(365).default(30),
+});
+
+const TxTopUpSchema = z.object({
+  provider: StellarAddressSchema,
+  slaId: z.number().int().positive(),
+  amountStroops: z.string().regex(/^\d+$/),
+});
+
+const TxSlaActionSchema = z.object({
+  provider: StellarAddressSchema,
+  slaId: z.number().int().positive(),
+});
+
+const TxRegisterOracleSchema = z.object({
+  owner: StellarAddressSchema,
+  name: z.string().min(2).max(80),
+  category: z.string().min(2).max(40),
+  pubkey: z.string().regex(/^[0-9a-fA-F]{64}$/),
+});
+
+const TxSubmitBreachSchema = z.object({
+  submitter: StellarAddressSchema,
+  slaId: z.number().int().positive(),
+  breachUnits: z.number().int().positive(),
+  observedValue: z.string().regex(/^-?\d+$/),
+  nonce: z.number().int().positive(),
+  attestedAt: z.number().int().positive(),
+  signature: z.string().regex(/^[0-9a-fA-F]{128}$/),
+});
+
+const TxSubmitSignedSchema = z.object({
+  signedXdr: z.string().min(10),
+});
+
+function requireApiKey(config: AppConfig, request: FastifyRequest, reply: FastifyReply): boolean {
+  if (!config.apiKey) return true;
+  const provided = request.headers["x-api-key"];
+  if (provided !== config.apiKey) {
+    void reply.code(401).send({ error: "Unauthorized: invalid or missing x-api-key" });
+    return false;
+  }
+  return true;
+}
+
+export async function processAttestation(
   store: SlaStore,
   indexer: SorobanIndexer,
   config: AppConfig,
@@ -55,7 +138,7 @@ async function processAttestation(
   att: SignedBreachAttestation,
 ): Promise<{ status: number; body: unknown }> {
   if (sla.status !== "Active") {
-    return { status: 400, body: { error: "SLA is already settled" } };
+    return { status: 400, body: { error: "SLA is already settled or cancelled" } };
   }
   const nonce = Number(att.nonce);
   if (nonce <= sla.last_nonce) {
@@ -67,9 +150,16 @@ async function processAttestation(
       },
     };
   }
+  const now = Math.floor(Date.now() / 1000);
   const attestedAt = Number(att.attestedAt);
+  if (attestedAt > now + 30) {
+    return { status: 400, body: { error: "future_attestation" } };
+  }
   if (attestedAt < sla.start_time || attestedAt > sla.end_time + 86_400) {
     return { status: 400, body: { error: "outside_sla_window" } };
+  }
+  if (!isThresholdBreached(sla.metric_type, sla.threshold_bps, BigInt(att.observedValue))) {
+    return { status: 400, body: { error: "threshold_not_breached" } };
   }
 
   const valid = await verifyBreachAttestation(att, sla.oracle_pubkey);
@@ -89,10 +179,27 @@ async function processAttestation(
     return { status: 400, body: { error: "collateral_exhausted" } };
   }
 
-  const nextRebated = (BigInt(sla.rebated) + rebate).toString();
-  const txHash = crypto.randomBytes(32).toString("hex");
-  const now = Math.floor(Date.now() / 1000);
+  let txHash = crypto.randomBytes(32).toString("hex");
+  if (config.slaVaultContractId && config.relayerSecretKey) {
+    const relayer = Keypair.fromSecret(config.relayerSecretKey);
+    const { xdr } = await buildSubmitBreachTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      submitter: relayer.publicKey(),
+      attestation: att,
+    });
+    const tx = TransactionBuilder.fromXDR(xdr, config.networkPassphrase);
+    tx.sign(relayer);
+    const submitted = await submitSignedTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      signedXdr: tx.toXDR(),
+    });
+    txHash = submitted.hash;
+  }
 
+  const nextRebated = (BigInt(sla.rebated) + rebate).toString();
   store.db
     .prepare("UPDATE slas SET rebated = ?, last_nonce = ? WHERE id = ?")
     .run(nextRebated, nonce, sla.id);
@@ -115,16 +222,18 @@ async function processAttestation(
       now,
     );
 
-  indexer.recordLocalEvent("sla:rebate", {
-    slaId: sla.id,
-    client: sla.client,
-    breachUnits: att.breachUnits,
-    observedValue: att.observedValue,
-    nonce,
-    payout: payout.toString(),
-    fee: fee.toString(),
-    txHash,
-  });
+  if (!config.slaVaultContractId) {
+    indexer.recordLocalEvent("sla:rebate", {
+      slaId: sla.id,
+      client: sla.client,
+      breachUnits: att.breachUnits,
+      observedValue: att.observedValue,
+      nonce,
+      payout: payout.toString(),
+      fee: fee.toString(),
+      txHash,
+    });
+  }
 
   const rebateRow = store.db
     .prepare("SELECT * FROM rebates WHERE id = ?")
@@ -137,12 +246,17 @@ export function registerSlaRoutes(
   store: SlaStore,
   indexer: SorobanIndexer,
   config: AppConfig,
+  telemetryWorker?: TelemetryOracleWorker,
 ): void {
   app.get("/api/health", async () => ({
     status: "ok",
     protocol: "slaguard/v1",
     domainId: config.domainId,
     networkPassphrase: config.networkPassphrase,
+    oracleRegistryContractId: config.oracleRegistryContractId,
+    slaVaultContractId: config.slaVaultContractId,
+    tokenContractId: config.tokenContractId,
+    enableDemoEndpoints: config.enableDemoEndpoints,
     indexer: indexer.getStatus(),
   }));
 
@@ -167,6 +281,10 @@ export function registerSlaRoutes(
       totalRebatedStroops: totalRebated.toString(),
       remainingCollateralStroops: (totalCollateral - totalRebated).toString(),
       domainId: config.domainId,
+      networkPassphrase: config.networkPassphrase,
+      oracleRegistryContractId: config.oracleRegistryContractId,
+      slaVaultContractId: config.slaVaultContractId,
+      enableDemoEndpoints: config.enableDemoEndpoints,
       indexer: indexer.getStatus(),
     };
   });
@@ -183,6 +301,7 @@ export function registerSlaRoutes(
   }));
 
   app.post("/api/oracles", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
     const parsed = CreateOracleSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const now = Math.floor(Date.now() / 1000);
@@ -203,11 +322,13 @@ export function registerSlaRoutes(
   app.get("/api/slas", async () => ({ slas: store.listSlas() }));
 
   app.post("/api/slas", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
     const parsed = CreateSlaSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const d = parsed.data;
     const oracle = store.getOracle(d.oracleId);
     if (!oracle) return reply.code(404).send({ error: "Oracle not found" });
+    if (!oracle.active) return reply.code(400).send({ error: "Oracle is inactive" });
 
     const now = Math.floor(Date.now() / 1000);
     const end = now + d.durationDays * 86_400;
@@ -243,6 +364,7 @@ export function registerSlaRoutes(
   });
 
   app.post("/api/slas/:id/topup", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
     const id = Number((request.params as { id: string }).id);
     const parsed = TopUpSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
@@ -277,6 +399,10 @@ export function registerSlaRoutes(
   });
 
   app.post("/api/slas/:id/simulate-breach", async (request, reply) => {
+    if (!config.enableDemoEndpoints) {
+      return reply.code(403).send({ error: "Demo endpoints are disabled" });
+    }
+    if (!requireApiKey(config, request, reply)) return;
     const id = Number((request.params as { id: string }).id);
     const sla = store.getSla(id);
     if (!sla) return reply.code(404).send({ error: "SLA not found" });
@@ -308,12 +434,16 @@ export function registerSlaRoutes(
   });
 
   app.post("/api/slas/:id/release", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
     const id = Number((request.params as { id: string }).id);
     const sla = store.getSla(id);
     if (!sla) return reply.code(404).send({ error: "SLA not found" });
     if (sla.status !== "Active") return reply.code(400).send({ error: "SLA already settled" });
 
     const body = request.body as { forceEnd?: boolean } | undefined;
+    if (body?.forceEnd && !config.enableDemoEndpoints) {
+      return reply.code(403).send({ error: "forceEnd is disabled in live mode" });
+    }
     const now = Math.floor(Date.now() / 1000);
     if (!body?.forceEnd && now < sla.end_time + 86_400) {
       return reply.code(400).send({ error: "reporting_window_open" });
@@ -323,6 +453,171 @@ export function registerSlaRoutes(
     store.db.prepare("UPDATE slas SET status = 'Settled' WHERE id = ?").run(id);
     indexer.recordLocalEvent("sla:release", { slaId: id, releasedAmount: released });
     return { sla: store.getSla(id), releasedAmountStroops: released };
+  });
+
+  app.post("/api/slas/:id/cancel", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const id = Number((request.params as { id: string }).id);
+    const sla = store.getSla(id);
+    if (!sla) return reply.code(404).send({ error: "SLA not found" });
+    if (sla.status !== "Active") return reply.code(400).send({ error: "SLA not active" });
+    const now = Math.floor(Date.now() / 1000);
+    if (now >= sla.start_time || BigInt(sla.rebated) > 0n) {
+      return reply.code(400).send({ error: "sla_already_started" });
+    }
+
+    store.db.prepare("UPDATE slas SET status = 'Cancelled' WHERE id = ?").run(id);
+    indexer.recordLocalEvent("sla:cancel", { slaId: id, refundedAmount: sla.collateral });
+    return { sla: store.getSla(id), refundedAmountStroops: sla.collateral };
+  });
+
+  app.post("/api/telemetry/ingest", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const parsed = TelemetryIngestSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const worker =
+      telemetryWorker ??
+      new TelemetryOracleWorker(store, config, (sla, att) =>
+        processAttestation(store, indexer, config, sla, att),
+      );
+    const out = await worker.evaluateAndAttest(
+      parsed.data.slaId,
+      BigInt(parsed.data.observedValue),
+      parsed.data.breachUnits,
+    );
+    if (out.result && out.result.status >= 400) {
+      return reply.code(out.result.status).send(out.result.body);
+    }
+    return {
+      breached: out.breached,
+      attestation: out.attestation,
+      ...(out.result?.body as object | undefined),
+    };
+  });
+
+  // Soroban unsigned XDR transaction builders + signed XDR submitter
+  app.post("/api/tx/create-sla", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxCreateSlaSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    const startTime = d.startTime ?? Math.floor(Date.now() / 1000);
+    const endTime = startTime + d.durationDays * 86_400;
+    const res = await buildCreateSlaTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      provider: d.provider,
+      client: d.client,
+      oracleId: d.oracleId,
+      metricTypeIndex: METRIC_TYPE_INDEX[d.metricType],
+      thresholdBps: d.thresholdBps,
+      rebateBpsPerUnit: d.rebateBpsPerUnit,
+      collateral: d.collateralStroops,
+      startTime,
+      endTime,
+    });
+    return res;
+  });
+
+  app.post("/api/tx/topup", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxTopUpSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildTopUpCollateralTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      provider: parsed.data.provider,
+      slaId: parsed.data.slaId,
+      amount: parsed.data.amountStroops,
+    });
+  });
+
+  app.post("/api/tx/release", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxSlaActionSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildReleaseCollateralTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      provider: parsed.data.provider,
+      slaId: parsed.data.slaId,
+    });
+  });
+
+  app.post("/api/tx/cancel", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxSlaActionSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildCancelSlaTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      provider: parsed.data.provider,
+      slaId: parsed.data.slaId,
+    });
+  });
+
+  app.post("/api/tx/register-oracle", async (request, reply) => {
+    if (!config.oracleRegistryContractId) {
+      return reply.code(400).send({ error: "ORACLE_REGISTRY_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxRegisterOracleSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildRegisterOracleTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.oracleRegistryContractId,
+      owner: parsed.data.owner,
+      name: parsed.data.name,
+      category: parsed.data.category,
+      pubkeyHex: parsed.data.pubkey,
+    });
+  });
+
+  app.post("/api/tx/submit-breach", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxSubmitBreachSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildSubmitBreachTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      submitter: parsed.data.submitter,
+      attestation: {
+        domainId: config.domainId,
+        slaId: String(parsed.data.slaId),
+        breachUnits: parsed.data.breachUnits,
+        observedValue: parsed.data.observedValue,
+        nonce: String(parsed.data.nonce),
+        attestedAt: String(parsed.data.attestedAt),
+        signature: parsed.data.signature,
+      },
+    });
+  });
+
+  app.post("/api/tx/submit", async (request, reply) => {
+    const parsed = TxSubmitSignedSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const result = await submitSignedTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      signedXdr: parsed.data.signedXdr,
+    });
+    await indexer.pollOnce();
+    return result;
   });
 
   app.get("/api/rebates", async () => ({ rebates: store.listRebates(50) }));

@@ -2,9 +2,10 @@
 
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
+use oracle_registry::{OracleRegistryContract, OracleRegistryContractClient};
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
-    token, Address, BytesN, Env,
+    token, Address, BytesN, Env, String as SorobanString,
 };
 
 fn create_token<'a>(
@@ -55,12 +56,15 @@ fn sign_breach(
 struct Harness<'a> {
     env: Env,
     client: SlaVaultContractClient<'a>,
+    registry: OracleRegistryContractClient<'a>,
     token: token::Client<'a>,
+    admin: Address,
+    oracle_owner: Address,
     provider: Address,
     sla_client: Address,
     treasury: Address,
     signing_key: SigningKey,
-    oracle_pubkey: BytesN<32>,
+    oracle_id: u64,
     domain: BytesN<32>,
 }
 
@@ -70,6 +74,7 @@ fn setup() -> Harness<'static> {
     env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
 
     let admin = Address::generate(&env);
+    let oracle_owner = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let provider = Address::generate(&env);
     let sla_client = Address::generate(&env);
@@ -78,25 +83,38 @@ fn setup() -> Harness<'static> {
     let (token, asset_admin, token_addr) = create_token(&env, &token_admin);
     asset_admin.mint(&provider, &20_000_000);
 
+    let reg_cid = env.register(OracleRegistryContract, ());
+    let registry = OracleRegistryContractClient::new(&env, &reg_cid);
+    registry.initialize(&admin);
+
+    let signing_key = SigningKey::from_bytes(&[0x33; 32]);
+    let oracle_pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+    let oracle_id = registry.register_oracle(
+        &oracle_owner,
+        &SorobanString::from_str(&env, "ChainPulse"),
+        &SorobanString::from_str(&env, "CloudUptime"),
+        &oracle_pubkey,
+    );
+
     let cid = env.register(SlaVaultContract, ());
     let client = SlaVaultContractClient::new(&env, &cid);
     let domain = BytesN::from_array(&env, &[0xCD; 32]);
 
     // 1% fee (100 bps)
-    client.initialize(&admin, &token_addr, &treasury, &100, &domain);
-
-    let signing_key = SigningKey::from_bytes(&[0x33; 32]);
-    let oracle_pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+    client.initialize(&admin, &token_addr, &treasury, &reg_cid, &100, &domain);
 
     Harness {
         env,
         client,
+        registry,
         token,
+        admin,
+        oracle_owner,
         provider,
         sla_client,
         treasury,
         signing_key,
-        oracle_pubkey,
+        oracle_id,
         domain,
     }
 }
@@ -130,7 +148,7 @@ fn test_sla_breach_rebate_cap_and_collateral_release() {
     let sla_id = h.client.create_sla(
         &h.provider,
         &h.sla_client,
-        &h.oracle_pubkey,
+        &h.oracle_id,
         &MetricType::CloudUptime,
         &9_990,
         &500,
@@ -140,6 +158,9 @@ fn test_sla_breach_rebate_cap_and_collateral_release() {
     );
     assert_eq!(sla_id, 1);
     assert_eq!(h.client.sla_count(), 1);
+
+    // Advance ledger past attested_at
+    h.env.ledger().with_mut(|l| l.timestamp = start + 3_600);
 
     // 2 breach units -> 10% = 1_000_000 rebate -> fee = 10_000, payout = 990_000
     let att1 = sign_breach(
@@ -180,7 +201,7 @@ fn test_invalid_oracle_signature_panics() {
     let sla_id = h.client.create_sla(
         &h.provider,
         &h.sla_client,
-        &h.oracle_pubkey,
+        &h.oracle_id,
         &MetricType::ColdChainTemp,
         &800,
         &500,
@@ -189,7 +210,170 @@ fn test_invalid_oracle_signature_panics() {
         &end,
     );
 
+    h.env.ledger().with_mut(|l| l.timestamp = start + 100);
     let rogue_key = SigningKey::from_bytes(&[0x99; 32]);
     let bad = sign_breach(&h.env, &rogue_key, &h.domain, sla_id, 1, 1200, 1, start + 100);
     h.client.submit_breach_attestation(&bad);
+}
+
+#[test]
+fn test_oracle_rotation_and_deactivation() {
+    let h = setup();
+    let start = 1_700_000_000u64;
+    let end = start + 86_400;
+    let sla_id = h.client.create_sla(
+        &h.provider,
+        &h.sla_client,
+        &h.oracle_id,
+        &MetricType::CloudUptime,
+        &9_990,
+        &500,
+        &10_000_000,
+        &start,
+        &end,
+    );
+
+    // Rotate oracle key in oracle-registry; new key should work immediately on existing SLA
+    let rotated_key = SigningKey::from_bytes(&[0x44; 32]);
+    let rotated_pub = BytesN::from_array(&h.env, &rotated_key.verifying_key().to_bytes());
+    h.registry.rotate_pubkey(&h.oracle_id, &rotated_pub);
+
+    h.env.ledger().with_mut(|l| l.timestamp = start + 100);
+    let att = sign_breach(&h.env, &rotated_key, &h.domain, sla_id, 1, 9_800, 1, start + 100);
+    let payout = h.client.submit_breach_attestation(&att);
+    assert_eq!(payout, 495_000);
+
+    // Deactivate oracle -> attestations and new SLAs are rejected
+    h.registry.set_oracle_status(&h.admin, &h.oracle_id, &false);
+    let att2 = sign_breach(&h.env, &rotated_key, &h.domain, sla_id, 1, 9_800, 2, start + 100);
+    assert_eq!(
+        h.client.try_submit_breach_attestation(&att2),
+        Err(Ok(SlaError::OracleInactive))
+    );
+    assert_eq!(
+        h.client.try_create_sla(
+            &h.provider,
+            &h.sla_client,
+            &h.oracle_id,
+            &MetricType::CloudUptime,
+            &9_990,
+            &500,
+            &1_000_000,
+            &start,
+            &end,
+        ),
+        Err(Ok(SlaError::OracleInactive))
+    );
+}
+
+#[test]
+fn test_threshold_future_and_exhausted_guards() {
+    let h = setup();
+    let start = 1_700_000_000u64;
+    let end = start + 86_400;
+    let sla_id = h.client.create_sla(
+        &h.provider,
+        &h.sla_client,
+        &h.oracle_id,
+        &MetricType::CloudUptime,
+        &9_990,
+        &5_000, // 50% per breach unit
+        &10_000_000,
+        &start,
+        &end,
+    );
+
+    // Future attestation rejected
+    let future_att = sign_breach(&h.env, &h.signing_key, &h.domain, sla_id, 1, 9_800, 1, start + 500);
+    assert_eq!(
+        h.client.try_submit_breach_attestation(&future_att),
+        Err(Ok(SlaError::FutureAttestation))
+    );
+
+    // Non-breaching observed value rejected (CloudUptime >= 9990)
+    h.env.ledger().with_mut(|l| l.timestamp = start + 500);
+    let ok_metric = sign_breach(&h.env, &h.signing_key, &h.domain, sla_id, 1, 9_995, 1, start + 500);
+    assert_eq!(
+        h.client.try_submit_breach_attestation(&ok_metric),
+        Err(Ok(SlaError::ThresholdNotBreached))
+    );
+
+    // Exhaust collateral with 2 breach units (100% of collateral)
+    let full_breach = sign_breach(&h.env, &h.signing_key, &h.domain, sla_id, 2, 9_500, 1, start + 500);
+    assert_eq!(h.client.submit_breach_attestation(&full_breach), 9_900_000);
+    assert_eq!(h.client.remaining_collateral(&sla_id), 0);
+
+    // Subsequent attestation rejected with CollateralExhausted (nonce not incremented)
+    let extra = sign_breach(&h.env, &h.signing_key, &h.domain, sla_id, 1, 9_500, 2, start + 500);
+    assert_eq!(
+        h.client.try_submit_breach_attestation(&extra),
+        Err(Ok(SlaError::CollateralExhausted))
+    );
+}
+
+#[test]
+fn test_cancel_sla_and_admin_controls() {
+    let h = setup();
+    let start = 1_700_001_000u64;
+    let end = start + 86_400;
+    let sla_id = h.client.create_sla(
+        &h.provider,
+        &h.sla_client,
+        &h.oracle_id,
+        &MetricType::FreightDelivery,
+        &2400,
+        &500,
+        &5_000_000,
+        &start,
+        &end,
+    );
+
+    // Cancel before start_time refunds full collateral
+    let refund = h.client.cancel_sla(&sla_id);
+    assert_eq!(refund, 5_000_000);
+    assert_eq!(h.client.get_sla(&sla_id).status, SlaStatus::Cancelled);
+
+    // Cannot cancel an SLA after start_time
+    let sla2 = h.client.create_sla(
+        &h.provider,
+        &h.sla_client,
+        &h.oracle_id,
+        &MetricType::FreightDelivery,
+        &2400,
+        &500,
+        &5_000_000,
+        &start,
+        &end,
+    );
+    h.env.ledger().with_mut(|l| l.timestamp = start);
+    assert_eq!(h.client.try_cancel_sla(&sla2), Err(Ok(SlaError::SlaAlreadyStarted)));
+
+    // Pause blocks create_sla and submit_breach_attestation
+    h.client.set_paused(&true);
+    assert_eq!(
+        h.client.try_create_sla(
+            &h.provider,
+            &h.sla_client,
+            &h.oracle_id,
+            &MetricType::CloudUptime,
+            &9990,
+            &500,
+            &1_000_000,
+            &start,
+            &end,
+        ),
+        Err(Ok(SlaError::ContractPaused))
+    );
+    h.client.set_paused(&false);
+
+    // Update config & admin
+    let new_treasury = Address::generate(&h.env);
+    let new_admin = Address::generate(&h.env);
+    h.client.update_config(&Some(new_treasury.clone()), &Some(250), &None);
+    let cfg = h.client.get_config();
+    assert_eq!(cfg.treasury, new_treasury);
+    assert_eq!(cfg.fee_bps, 250);
+
+    h.client.set_admin(&new_admin);
+    assert_eq!(h.client.get_config().admin, new_admin);
 }

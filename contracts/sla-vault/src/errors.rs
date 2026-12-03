@@ -16,4 +16,11 @@ pub enum SlaError {
     InvalidNonce = 10,
     OutsideSlaWindow = 11,
     ReportingWindowOpen = 12,
+    OracleInactive = 13,
+    ContractPaused = 14,
+    CollateralExhausted = 15,
+    FutureAttestation = 16,
+    ThresholdNotBreached = 17,
+    SlaAlreadyStarted = 18,
+    Unauthorized = 19,
 }

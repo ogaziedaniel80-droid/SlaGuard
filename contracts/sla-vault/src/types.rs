@@ -1,4 +1,23 @@
-use soroban_sdk::{contracttype, Address, BytesN};
+use soroban_sdk::{contractclient, contracttype, Address, BytesN, Env, String};
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Oracle {
+    pub id: u64,
+    pub owner: Address,
+    pub name: String,
+    pub category: String,
+    pub pubkey: BytesN<32>,
+    pub active: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[contractclient(name = "OracleRegistryClient")]
+pub trait OracleRegistryInterface {
+    fn get_oracle(env: Env, oracle_id: u64) -> Oracle;
+    fn is_active(env: Env, oracle_id: u64) -> bool;
+}
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -15,6 +34,7 @@ pub enum MetricType {
 pub enum SlaStatus {
     Active = 0,
     Settled = 1,
+    Cancelled = 2,
 }
 
 #[contracttype]
@@ -23,8 +43,10 @@ pub struct Config {
     pub admin: Address,
     pub token: Address,
     pub treasury: Address,
+    pub oracle_registry: Address,
     pub fee_bps: u32,
     pub domain_id: BytesN<32>,
+    pub paused: bool,
 }
 
 #[contracttype]
@@ -33,7 +55,7 @@ pub struct SlaAgreement {
     pub id: u64,
     pub provider: Address,
     pub client: Address,
-    pub oracle_pubkey: BytesN<32>,
+    pub oracle_id: u64,
     pub metric_type: MetricType,
     pub threshold_bps: u32,
     pub rebate_bps_per_unit: u32,

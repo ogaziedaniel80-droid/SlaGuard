@@ -10,7 +10,10 @@ mod test;
 
 pub use attestation::{encode_attestation_payload, ATTESTATION_MAGIC, ATTESTATION_PAYLOAD_LEN};
 pub use errors::SlaError;
-pub use types::{BreachAttestation, Config, DataKey, MetricType, SlaAgreement, SlaStatus};
+pub use types::{
+    BreachAttestation, Config, DataKey, MetricType, Oracle, OracleRegistryClient, SlaAgreement,
+    SlaStatus,
+};
 
 use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env};
 
@@ -32,6 +35,7 @@ impl SlaVaultContract {
         admin: Address,
         token: Address,
         treasury: Address,
+        oracle_registry: Address,
         fee_bps: u32,
         domain_id: BytesN<32>,
     ) -> Result<(), SlaError> {
@@ -47,8 +51,10 @@ impl SlaVaultContract {
             admin,
             token,
             treasury,
+            oracle_registry,
             fee_bps,
             domain_id,
+            paused: false,
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().set(&DataKey::NextSlaId, &1u64);
@@ -61,7 +67,7 @@ impl SlaVaultContract {
         env: Env,
         provider: Address,
         client: Address,
-        oracle_pubkey: BytesN<32>,
+        oracle_id: u64,
         metric_type: MetricType,
         threshold_bps: u32,
         rebate_bps_per_unit: u32,
@@ -70,6 +76,9 @@ impl SlaVaultContract {
         end_time: u64,
     ) -> Result<u64, SlaError> {
         let config = read_config(&env)?;
+        if config.paused {
+            return Err(SlaError::ContractPaused);
+        }
         provider.require_auth();
 
         if collateral <= 0 {
@@ -82,6 +91,9 @@ impl SlaVaultContract {
             return Err(SlaError::InvalidRebateRate);
         }
 
+        let oracle = fetch_active_oracle(&env, &config.oracle_registry, oracle_id)?;
+        let _ = oracle;
+
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&provider, &env.current_contract_address(), &collateral);
 
@@ -90,7 +102,7 @@ impl SlaVaultContract {
             id: sla_id,
             provider: provider.clone(),
             client: client.clone(),
-            oracle_pubkey,
+            oracle_id,
             metric_type,
             threshold_bps,
             rebate_bps_per_unit,
@@ -116,6 +128,7 @@ impl SlaVaultContract {
             sla_id,
             &provider,
             &client,
+            oracle_id,
             collateral,
             rebate_bps_per_unit,
             start_time,
@@ -126,6 +139,9 @@ impl SlaVaultContract {
 
     pub fn top_up_collateral(env: Env, sla_id: u64, amount: i128) -> Result<(), SlaError> {
         let config = read_config(&env)?;
+        if config.paused {
+            return Err(SlaError::ContractPaused);
+        }
         if amount <= 0 {
             return Err(SlaError::InvalidAmount);
         }
@@ -163,6 +179,9 @@ impl SlaVaultContract {
         attestation: BreachAttestation,
     ) -> Result<i128, SlaError> {
         let config = read_config(&env)?;
+        if config.paused {
+            return Err(SlaError::ContractPaused);
+        }
         if attestation.breach_units == 0 {
             return Err(SlaError::InvalidBreachUnits);
         }
@@ -177,19 +196,30 @@ impl SlaVaultContract {
         if sla.status != SlaStatus::Active {
             return Err(SlaError::SlaNotActive);
         }
+        if sla.collateral <= sla.rebated {
+            return Err(SlaError::CollateralExhausted);
+        }
         if attestation.nonce <= sla.last_nonce {
             return Err(SlaError::InvalidNonce);
+        }
+        if attestation.attested_at > env.ledger().timestamp() {
+            return Err(SlaError::FutureAttestation);
         }
         if attestation.attested_at < sla.start_time
             || attestation.attested_at > sla.end_time + REPORTING_GRACE_SECS
         {
             return Err(SlaError::OutsideSlaWindow);
         }
+        if !is_threshold_breached(sla.metric_type, sla.threshold_bps, attestation.observed_value) {
+            return Err(SlaError::ThresholdNotBreached);
+        }
+
+        let oracle = fetch_active_oracle(&env, &config.oracle_registry, sla.oracle_id)?;
 
         attestation::verify_attestation_signature(
             &env,
             &config.domain_id,
-            &sla.oracle_pubkey,
+            &oracle.pubkey,
             attestation.sla_id,
             attestation.breach_units,
             attestation.observed_value,
@@ -198,9 +228,11 @@ impl SlaVaultContract {
             &attestation.signature,
         );
 
-        let raw_rebate = (sla.collateral
-            * (attestation.breach_units as i128)
-            * (sla.rebate_bps_per_unit as i128))
+        let raw_rebate = sla
+            .collateral
+            .checked_mul(attestation.breach_units as i128)
+            .and_then(|v| v.checked_mul(sla.rebate_bps_per_unit as i128))
+            .ok_or(SlaError::InvalidAmount)?
             / BPS_DENOMINATOR;
         let remaining = sla.collateral - sla.rebated;
         let rebate = if raw_rebate < remaining {
@@ -209,7 +241,10 @@ impl SlaVaultContract {
             remaining
         };
 
-        let fee = (rebate * (config.fee_bps as i128)) / BPS_DENOMINATOR;
+        let fee = rebate
+            .checked_mul(config.fee_bps as i128)
+            .ok_or(SlaError::InvalidAmount)?
+            / BPS_DENOMINATOR;
         let payout = rebate - fee;
 
         let token_client = token::Client::new(&env, &config.token);
@@ -239,6 +274,39 @@ impl SlaVaultContract {
             sla.rebated,
         );
         Ok(payout)
+    }
+
+    pub fn cancel_sla(env: Env, sla_id: u64) -> Result<i128, SlaError> {
+        let config = read_config(&env)?;
+        let key = DataKey::Sla(sla_id);
+        let mut sla: SlaAgreement = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(SlaError::SlaNotFound)?;
+
+        if sla.status != SlaStatus::Active {
+            return Err(SlaError::SlaNotActive);
+        }
+        sla.provider.require_auth();
+
+        if env.ledger().timestamp() >= sla.start_time || sla.rebated > 0 {
+            return Err(SlaError::SlaAlreadyStarted);
+        }
+
+        let refund = sla.collateral;
+        if refund > 0 {
+            let token_client = token::Client::new(&env, &config.token);
+            token_client.transfer(&env.current_contract_address(), &sla.provider, &refund);
+        }
+
+        sla.status = SlaStatus::Cancelled;
+        env.storage().persistent().set(&key, &sla);
+        extend_persistent(&env, &key);
+        extend_instance(&env);
+
+        events::emit_sla_cancelled(&env, sla.id, &sla.provider, refund);
+        Ok(refund)
     }
 
     pub fn release_collateral(env: Env, sla_id: u64) -> Result<i128, SlaError> {
@@ -278,6 +346,65 @@ impl SlaVaultContract {
         Ok(release_amount)
     }
 
+    pub fn update_config(
+        env: Env,
+        treasury: Option<Address>,
+        fee_bps: Option<u32>,
+        oracle_registry: Option<Address>,
+    ) -> Result<(), SlaError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+
+        if let Some(new_fee) = fee_bps {
+            if new_fee > MAX_FEE_BPS {
+                return Err(SlaError::InvalidFeeBps);
+            }
+            config.fee_bps = new_fee;
+        }
+        if let Some(new_treasury) = treasury {
+            config.treasury = new_treasury;
+        }
+        if let Some(new_registry) = oracle_registry {
+            config.oracle_registry = new_registry;
+        }
+
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+        events::emit_config_updated(
+            &env,
+            &config.treasury,
+            config.fee_bps,
+            &config.oracle_registry,
+        );
+        Ok(())
+    }
+
+    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), SlaError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+        config.admin = new_admin;
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), SlaError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+        config.paused = paused;
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+        events::emit_pause_changed(&env, paused);
+        Ok(())
+    }
+
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), SlaError> {
+        let config = read_config(&env)?;
+        config.admin.require_auth();
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+        Ok(())
+    }
+
     pub fn get_sla(env: Env, sla_id: u64) -> Result<SlaAgreement, SlaError> {
         let key = DataKey::Sla(sla_id);
         env.storage()
@@ -302,6 +429,30 @@ impl SlaVaultContract {
     pub fn remaining_collateral(env: Env, sla_id: u64) -> Result<i128, SlaError> {
         let sla = Self::get_sla(env, sla_id)?;
         Ok(sla.collateral - sla.rebated)
+    }
+}
+
+fn fetch_active_oracle(
+    env: &Env,
+    registry: &Address,
+    oracle_id: u64,
+) -> Result<Oracle, SlaError> {
+    let client = OracleRegistryClient::new(env, registry);
+    let oracle = client
+        .try_get_oracle(&oracle_id)
+        .map_err(|_| SlaError::OracleInactive)?
+        .map_err(|_| SlaError::OracleInactive)?;
+    if !oracle.active {
+        return Err(SlaError::OracleInactive);
+    }
+    Ok(oracle)
+}
+
+fn is_threshold_breached(metric_type: MetricType, threshold_bps: u32, observed_value: i64) -> bool {
+    let threshold = threshold_bps as i64;
+    match metric_type {
+        MetricType::CloudUptime => observed_value < threshold,
+        MetricType::FreightDelivery | MetricType::ColdChainTemp => observed_value > threshold,
     }
 }
 

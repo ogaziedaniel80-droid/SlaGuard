@@ -7,6 +7,7 @@ pub struct SlaCreated {
     pub sla_id: u64,
     pub provider: Address,
     pub client: Address,
+    pub oracle_id: u64,
     pub collateral: i128,
     pub rebate_bps_per_unit: u32,
     pub start_time: u64,
@@ -46,11 +47,36 @@ pub struct CollateralReleased {
     pub total_rebated: i128,
 }
 
+#[contractevent(topics = ["sla", "cancel"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlaCancelled {
+    #[topic]
+    pub sla_id: u64,
+    pub provider: Address,
+    pub refunded_amount: i128,
+}
+
+#[contractevent(topics = ["sla", "config"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigUpdated {
+    pub treasury: Address,
+    pub fee_bps: u32,
+    pub oracle_registry: Address,
+}
+
+#[contractevent(topics = ["sla", "pause"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseChanged {
+    pub paused: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn emit_sla_created(
     env: &Env,
     sla_id: u64,
     provider: &Address,
     client: &Address,
+    oracle_id: u64,
     collateral: i128,
     rebate_bps_per_unit: u32,
     start_time: u64,
@@ -60,6 +86,7 @@ pub fn emit_sla_created(
         sla_id,
         provider: provider.clone(),
         client: client.clone(),
+        oracle_id,
         collateral,
         rebate_bps_per_unit,
         start_time,
@@ -115,4 +142,31 @@ pub fn emit_collateral_released(
         total_rebated,
     }
     .publish(env);
+}
+
+pub fn emit_sla_cancelled(env: &Env, sla_id: u64, provider: &Address, refunded_amount: i128) {
+    SlaCancelled {
+        sla_id,
+        provider: provider.clone(),
+        refunded_amount,
+    }
+    .publish(env);
+}
+
+pub fn emit_config_updated(
+    env: &Env,
+    treasury: &Address,
+    fee_bps: u32,
+    oracle_registry: &Address,
+) {
+    ConfigUpdated {
+        treasury: treasury.clone(),
+        fee_bps,
+        oracle_registry: oracle_registry.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_pause_changed(env: &Env, paused: bool) {
+    PauseChanged { paused }.publish(env);
 }

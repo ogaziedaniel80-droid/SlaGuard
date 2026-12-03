@@ -16,7 +16,9 @@ export async function buildServer(
   overrides: Partial<AppConfig> = {},
 ): Promise<BuiltServer> {
   const config = loadConfig(overrides);
-  const store = new SlaStore(config.dbPath);
+  const store = new SlaStore(config.dbPath, {
+    seedDemo: !config.slaVaultContractId && process.env.NODE_ENV !== "production",
+  });
   const indexer = new SorobanIndexer(store, config);
 
   const app = Fastify({ logger: false });

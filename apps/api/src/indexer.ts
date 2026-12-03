@@ -12,6 +12,8 @@ export interface IndexerStatus {
 }
 
 export interface RawSorobanEvent {
+  id?: string;
+  txHash?: string;
   ledger: number;
   contractId: string;
   topic?: string[];
@@ -42,9 +44,12 @@ export function normalizeForJson(val: unknown): unknown {
 }
 
 export function decodeSorobanEvent(ev: RawSorobanEvent): {
+  eventId?: string;
+  txHash: string;
   ledger: number;
   contractId: string;
   eventType: string;
+  topics: string[];
   payload: unknown;
 } {
   const decodedTopics = (ev.topic ?? []).map((t) =>
@@ -52,9 +57,12 @@ export function decodeSorobanEvent(ev: RawSorobanEvent): {
   );
   const decodedValue = normalizeForJson(tryDecodeScValBase64(ev.value));
   return {
+    eventId: ev.id,
+    txHash: ev.txHash ?? "",
     ledger: ev.ledger,
     contractId: ev.contractId,
     eventType: decodedTopics.join(":") || "contract_event",
+    topics: decodedTopics,
     payload: decodedValue,
   };
 }
@@ -102,9 +110,9 @@ export class SorobanIndexer {
   }
 
   recordLocalEvent(eventType: string, payload: unknown): void {
-    const current = Number(this.store.getIndexerCursor("last_ledger") ?? "1000");
+    const current = Number(this.store.getIndexerCursor("sandbox_last_ledger") ?? "1000");
     const nextLedger = current + 1;
-    this.store.setIndexerCursor("last_ledger", String(nextLedger));
+    this.store.setIndexerCursor("sandbox_last_ledger", String(nextLedger));
     this.store.insertChainEvent({
       ledger: nextLedger,
       contractId:
@@ -114,49 +122,205 @@ export class SorobanIndexer {
     });
   }
 
+  projectDecodedEvent(decoded: {
+    eventId?: string;
+    txHash?: string;
+    ledger: number;
+    contractId: string;
+    eventType: string;
+    topics?: string[];
+    payload: unknown;
+  }): boolean {
+    const { inserted } = this.store.insertChainEvent({
+      eventId: decoded.eventId,
+      txHash: decoded.txHash,
+      ledger: decoded.ledger,
+      contractId: decoded.contractId,
+      eventType: decoded.eventType,
+      payload: decoded.payload,
+    });
+    if (!inserted) return false;
+
+    const parts = decoded.topics ?? decoded.eventType.split(":");
+    const prefix = parts.slice(0, 2).join(":");
+    const p = (decoded.payload ?? {}) as Record<string, unknown>;
+    const topicId = Number(parts[2] ?? 0);
+
+    switch (prefix) {
+      case "oracle:reg":
+        if (topicId > 0) {
+          this.store.projectOracleRegistered({
+            id: topicId,
+            name: String(p.name ?? `Oracle #${topicId}`),
+            category: String(p.category ?? "CloudUptime"),
+            pubkey: String(p.pubkey ?? ""),
+          });
+        }
+        break;
+      case "oracle:key":
+        if (topicId > 0) {
+          this.store.projectOracleKeyRotated({
+            id: topicId,
+            pubkey: String(p.new_pubkey ?? ""),
+          });
+        }
+        break;
+      case "oracle:stat":
+        if (topicId > 0) {
+          this.store.projectOracleStatus({
+            id: topicId,
+            active: Boolean(p.active),
+          });
+        }
+        break;
+      case "sla:new":
+        if (topicId > 0) {
+          this.store.projectSlaCreated({
+            id: topicId,
+            provider: String(p.provider ?? ""),
+            client: String(p.client ?? ""),
+            oracleId: Number(p.oracle_id ?? 1),
+            collateral: String(p.collateral ?? "0"),
+            rebateBpsPerUnit: Number(p.rebate_bps_per_unit ?? 0),
+            startTime: Number(p.start_time ?? 0),
+            endTime: Number(p.end_time ?? 0),
+          });
+        }
+        break;
+      case "sla:topup":
+        if (topicId > 0) {
+          this.store.projectCollateralToppedUp({
+            slaId: topicId,
+            newCollateral: String(p.new_collateral ?? "0"),
+          });
+        }
+        break;
+      case "sla:rebate":
+        if (topicId > 0) {
+          this.store.projectRebateDisbursed({
+            slaId: topicId,
+            client: String(p.client ?? ""),
+            breachUnits: Number(p.breach_units ?? 0),
+            observedValue: String(p.observed_value ?? "0"),
+            nonce: Number(p.nonce ?? 0),
+            payout: String(p.payout ?? "0"),
+            fee: String(p.fee ?? "0"),
+            totalRebated: String(p.total_rebated ?? "0"),
+            txHash: decoded.txHash ?? "",
+          });
+        }
+        break;
+      case "sla:release":
+        if (topicId > 0) {
+          this.store.projectCollateralReleased({
+            slaId: topicId,
+            totalRebated: String(p.total_rebated ?? "0"),
+          });
+        }
+        break;
+      case "sla:cancel":
+        if (topicId > 0) {
+          this.store.projectSlaCancelled({ slaId: topicId });
+        }
+        break;
+    }
+    return true;
+  }
+
+  private async fetchLatestLedger(): Promise<number> {
+    const res = await fetch(this.config.sorobanRpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getLatestLedger",
+      }),
+    });
+    if (!res.ok) throw new Error(`Soroban RPC HTTP ${res.status}`);
+    const json = (await res.json()) as {
+      result?: { sequence?: number };
+      error?: { message?: string };
+    };
+    if (json.error) throw new Error(json.error.message ?? "Soroban RPC error");
+    return json.result?.sequence ?? 1;
+  }
+
   async pollOnce(): Promise<number> {
-    if (!this.config.slaVaultContractId) return 0;
+    const contractIds = [
+      this.config.slaVaultContractId,
+      this.config.oracleRegistryContractId,
+    ].filter(Boolean);
+    if (contractIds.length === 0) return 0;
+
     this.lastPollAt = Math.floor(Date.now() / 1000);
-    const lastLedger = Number(this.store.getIndexerCursor("last_ledger") ?? "0");
+    let lastLedger = Number(this.store.getIndexerCursor("last_ledger") ?? "0");
 
     try {
-      const res = await fetch(this.config.sorobanRpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "getEvents",
-          params: {
-            startLedger: lastLedger > 0 ? lastLedger + 1 : undefined,
-            filters: [
-              {
-                type: "contract",
-                contractIds: [this.config.slaVaultContractId],
-              },
-            ],
-            pagination: { limit: 100 },
-          },
-        }),
-      });
-      if (!res.ok) throw new Error(`Soroban RPC HTTP ${res.status}`);
-      const json = (await res.json()) as {
-        result?: { events?: RawSorobanEvent[]; latestLedger?: number };
-        error?: { message?: string };
-      };
-      if (json.error) throw new Error(json.error.message ?? "Soroban RPC error");
-
-      const events = json.result?.events ?? [];
-      for (const rawEv of events) {
-        const decoded = decodeSorobanEvent(rawEv);
-        this.store.insertChainEvent(decoded);
+      if (lastLedger <= 0) {
+        const configuredStart =
+          (this.config as { indexerStartLedger?: number }).indexerStartLedger ?? 0;
+        if (configuredStart > 0) {
+          lastLedger = configuredStart - 1;
+        } else {
+          const latest = await this.fetchLatestLedger();
+          lastLedger = Math.max(0, latest - 1000);
+        }
       }
-      const latest = json.result?.latestLedger;
-      if (latest && latest > lastLedger) {
-        this.store.setIndexerCursor("last_ledger", String(latest));
+
+      let cursor: string | undefined;
+      let totalInserted = 0;
+      let latestLedger = lastLedger;
+
+      for (let page = 0; page < 10; page++) {
+        const res = await fetch(this.config.sorobanRpcUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "getEvents",
+            params: {
+              ...(cursor ? {} : { startLedger: lastLedger + 1 }),
+              filters: [{ type: "contract", contractIds }],
+              pagination: cursor ? { cursor, limit: 100 } : { limit: 100 },
+            },
+          }),
+        });
+        if (!res.ok) throw new Error(`Soroban RPC HTTP ${res.status}`);
+        const json = (await res.json()) as {
+          result?: {
+            events?: RawSorobanEvent[];
+            latestLedger?: number;
+            cursor?: string;
+          };
+          error?: { message?: string };
+        };
+        if (json.error) throw new Error(json.error.message ?? "Soroban RPC error");
+
+        const events = json.result?.events ?? [];
+        for (const rawEv of events) {
+          const decoded = decodeSorobanEvent(rawEv);
+          if (this.projectDecodedEvent(decoded)) {
+            totalInserted++;
+          }
+        }
+        if (json.result?.latestLedger && json.result.latestLedger > latestLedger) {
+          latestLedger = json.result.latestLedger;
+        }
+
+        const nextCursor = json.result?.cursor;
+        if (!nextCursor || events.length < 100) {
+          break;
+        }
+        cursor = nextCursor;
+      }
+
+      if (latestLedger > lastLedger) {
+        this.store.setIndexerCursor("last_ledger", String(latestLedger));
       }
       this.lastError = null;
-      return events.length;
+      return totalInserted;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
       return 0;

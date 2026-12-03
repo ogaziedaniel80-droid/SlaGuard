@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { Keypair } from "@stellar/stellar-sdk";
+
+function demoStellarAddress(seedByte: number): string {
+  return Keypair.fromRawEd25519Seed(Buffer.alloc(32, seedByte)).publicKey();
+}
 
 function deriveEd25519PubkeyHex(privHex: string): string {
   // Wrap raw 32-byte Ed25519 seed in PKCS#8 DER header (302e020100300506032b657004220420)
@@ -38,7 +43,7 @@ export interface SlaRow {
   last_nonce: number;
   start_time: number;
   end_time: number;
-  status: "Active" | "Settled";
+  status: "Active" | "Settled" | "Cancelled";
   created_at: number;
 }
 
@@ -58,6 +63,8 @@ export interface RebateRow {
 
 export interface ChainEventRow {
   id: number;
+  event_id: string | null;
+  tx_hash: string;
   ledger: number;
   contract_id: string;
   event_type: string;
@@ -68,13 +75,15 @@ export interface ChainEventRow {
 export class SlaStore {
   public readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: { seedDemo?: boolean } = {}) {
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
     this.migrate();
-    this.seedDemoData();
+    if (options.seedDemo) {
+      this.seedDemoData();
+    }
   }
 
   private migrate(): void {
@@ -125,6 +134,8 @@ export class SlaStore {
 
       CREATE TABLE IF NOT EXISTS chain_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT UNIQUE,
+        tx_hash TEXT NOT NULL DEFAULT '',
         ledger INTEGER NOT NULL,
         contract_id TEXT NOT NULL,
         event_type TEXT NOT NULL,
@@ -137,6 +148,18 @@ export class SlaStore {
         value TEXT NOT NULL
       );
     `);
+
+    const cols = this.db
+      .prepare("PRAGMA table_info(chain_events)")
+      .all() as Array<{ name: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("event_id")) {
+      this.db.exec("ALTER TABLE chain_events ADD COLUMN event_id TEXT;");
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_chain_events_event_id ON chain_events(event_id);");
+    }
+    if (!colNames.has("tx_hash")) {
+      this.db.exec("ALTER TABLE chain_events ADD COLUMN tx_hash TEXT NOT NULL DEFAULT '';");
+    }
   }
 
   private seedDemoData(): void {
@@ -172,8 +195,8 @@ export class SlaStore {
     const end = now + 30 * 86_400;
     insertSla.run(
       "Nebula Cloud 99.95% API Uptime",
-      "GPROVIDERCLOUD1SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-      "GCLIENTFINTECH1SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      demoStellarAddress(0x11),
+      demoStellarAddress(0x21),
       1,
       pubkeys[0],
       "CloudUptime",
@@ -187,8 +210,8 @@ export class SlaStore {
     );
     insertSla.run(
       "BioLogix Cold-Chain Pharma (2°C–8°C)",
-      "GPROVIDERPHARMA2SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-      "GCLIENTHOSPITAL2SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      demoStellarAddress(0x12),
+      demoStellarAddress(0x22),
       2,
       pubkeys[1],
       "ColdChainTemp",
@@ -202,8 +225,8 @@ export class SlaStore {
     );
     insertSla.run(
       "TransGlobal Express Port Delivery Window",
-      "GPROVIDERFREIGHT3SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
-      "GCLIENTRETAIL3SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+      demoStellarAddress(0x13),
+      demoStellarAddress(0x23),
       3,
       pubkeys[2],
       "FreightDelivery",
@@ -254,26 +277,165 @@ export class SlaStore {
   }
 
   insertChainEvent(input: {
+    eventId?: string;
+    txHash?: string;
     ledger: number;
     contractId: string;
     eventType: string;
     payload: unknown;
-  }): ChainEventRow {
+  }): { inserted: boolean; row?: ChainEventRow } {
     const now = Math.floor(Date.now() / 1000);
     const res = this.db
       .prepare(
-        "INSERT INTO chain_events (ledger, contract_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        `INSERT OR IGNORE INTO chain_events (event_id, tx_hash, ledger, contract_id, event_type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        input.eventId ?? null,
+        input.txHash ?? "",
         input.ledger,
         input.contractId,
         input.eventType,
         JSON.stringify(input.payload),
         now,
       );
-    return this.db
+    if (Number(res.changes) === 0) {
+      return { inserted: false };
+    }
+    const row = this.db
       .prepare("SELECT * FROM chain_events WHERE id = ?")
       .get(Number(res.lastInsertRowid)) as unknown as ChainEventRow;
+    return { inserted: true, row };
+  }
+
+  projectOracleRegistered(input: {
+    id: number;
+    name: string;
+    category: string;
+    pubkey: string;
+  }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        `INSERT INTO oracles (id, name, category, pubkey, privkey_demo, active, created_at)
+         VALUES (?, ?, ?, ?, '', 1, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           category = excluded.category,
+           pubkey = excluded.pubkey`,
+      )
+      .run(input.id, input.name, input.category, input.pubkey.toLowerCase(), now);
+  }
+
+  projectOracleKeyRotated(input: { id: number; pubkey: string }): void {
+    const pub = input.pubkey.toLowerCase();
+    this.db.prepare("UPDATE oracles SET pubkey = ? WHERE id = ?").run(pub, input.id);
+    this.db.prepare("UPDATE slas SET oracle_pubkey = ? WHERE oracle_id = ?").run(pub, input.id);
+  }
+
+  projectOracleStatus(input: { id: number; active: boolean }): void {
+    this.db
+      .prepare("UPDATE oracles SET active = ? WHERE id = ?")
+      .run(input.active ? 1 : 0, input.id);
+  }
+
+  projectSlaCreated(input: {
+    id: number;
+    provider: string;
+    client: string;
+    oracleId: number;
+    collateral: string;
+    rebateBpsPerUnit: number;
+    startTime: number;
+    endTime: number;
+  }): void {
+    const now = Math.floor(Date.now() / 1000);
+    const oracle = this.getOracle(input.oracleId);
+    const oraclePubkey = oracle?.pubkey ?? "";
+    const metricType =
+      oracle?.category === "ColdChainTemp" || oracle?.category === "FreightDelivery"
+        ? oracle.category
+        : "CloudUptime";
+    this.db
+      .prepare(
+        `INSERT INTO slas
+         (id, title, provider, client, oracle_id, oracle_pubkey, metric_type, threshold_label, threshold_bps, rebate_bps_per_unit, collateral, rebated, last_nonce, start_time, end_time, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', 0, ?, ?, 'Active', ?)
+         ON CONFLICT(id) DO NOTHING`,
+      )
+      .run(
+        input.id,
+        `On-Chain SLA #${input.id}`,
+        input.provider,
+        input.client,
+        input.oracleId,
+        oraclePubkey,
+        metricType,
+        "On-chain threshold",
+        9990,
+        input.rebateBpsPerUnit,
+        input.collateral,
+        input.startTime,
+        input.endTime,
+        now,
+      );
+  }
+
+  projectCollateralToppedUp(input: { slaId: number; newCollateral: string }): void {
+    this.db
+      .prepare("UPDATE slas SET collateral = ? WHERE id = ?")
+      .run(input.newCollateral, input.slaId);
+  }
+
+  projectRebateDisbursed(input: {
+    slaId: number;
+    client: string;
+    breachUnits: number;
+    observedValue: string;
+    nonce: number;
+    payout: string;
+    fee: string;
+    totalRebated: string;
+    txHash: string;
+  }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare("UPDATE slas SET rebated = ?, last_nonce = MAX(last_nonce, ?) WHERE id = ?")
+      .run(input.totalRebated, input.nonce, input.slaId);
+
+    const existing = this.db
+      .prepare("SELECT id FROM rebates WHERE sla_id = ? AND nonce = ?")
+      .get(input.slaId, input.nonce) as { id: number } | undefined;
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO rebates (sla_id, client, breach_units, observed_value, nonce, payout, fee, signature, tx_hash, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'onchain', ?, ?)`,
+        )
+        .run(
+          input.slaId,
+          input.client,
+          input.breachUnits,
+          input.observedValue,
+          input.nonce,
+          input.payout,
+          input.fee,
+          input.txHash,
+          now,
+        );
+    }
+  }
+
+  projectCollateralReleased(input: { slaId: number; totalRebated: string }): void {
+    this.db
+      .prepare("UPDATE slas SET status = 'Settled', rebated = ? WHERE id = ?")
+      .run(input.totalRebated, input.slaId);
+  }
+
+  projectSlaCancelled(input: { slaId: number }): void {
+    this.db
+      .prepare("UPDATE slas SET status = 'Cancelled' WHERE id = ?")
+      .run(input.slaId);
   }
 
   getIndexerCursor(key: string): string | null {

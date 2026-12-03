@@ -129,6 +129,32 @@ docker compose up --build -d
 
 ---
 
+## Roadmap
+
+### Phase 1 — Core Protocol & Testnet MVP (Completed)
+- [x] `oracle-registry` & `sla-vault` Soroban smart contracts with cross-contract oracle verification, key rotation, and deactivation
+- [x] Canonical 80-byte Ed25519 `BreachAttestation` codec in Rust and TypeScript (`@slaguard/sdk`)
+- [x] Soroban RPC event indexer with cursor pagination, deduplication, and SQLite state projection
+- [x] Fastify API gateway with `/api/tx/*` unsigned XDR builders, relayer submission, and telemetry ingest worker
+- [x] React 19 dashboard with Freighter wallet signing, oracle management, and rebate explorer
+
+### Phase 2 — Multi-Oracle Quorum & Telemetry Adapters
+- [ ] M-of-N threshold oracle quorum support in `sla-vault` to eliminate single-oracle trust
+- [ ] Native adapters for Prometheus/Datadog (cloud uptime), MQTT/LoRaWAN (cold-chain IoT), and carrier webhooks (freight)
+- [ ] Automated dispute / challenge window before high-value rebate disbursement
+
+### Phase 3 — Mainnet USDC Launch & Security Audit
+- [ ] External smart contract security audit and formal verification of rebate/collateral invariants
+- [ ] Stellar Mainnet deployment with Circle USDC SAC and multisig admin/treasury controls
+- [ ] Prometheus metrics, alerting, and horizontal indexer deployment
+
+### Phase 4 — Enterprise Integrations & Governance
+- [ ] Multi-asset collateral support (USDC, EURC, tokenized treasuries) and yield-bearing escrow
+- [ ] ERP/billing connectors (NetSuite, SAP, Stripe Invoicing) for automated B2B credit-note reconciliation
+- [ ] Decentralized oracle staking, slashing, and protocol fee governance
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

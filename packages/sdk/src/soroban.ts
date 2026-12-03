@@ -1,13 +1,26 @@
 import {
   Address,
   Contract,
+  StrKey,
   TransactionBuilder,
   nativeToScVal,
   rpc,
+  scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
 import { hexToBytes } from "./attestation.js";
-import type { SignedBreachAttestation } from "./types.js";
+import type {
+  OnChainConfig,
+  OnChainOracle,
+  OnChainSla,
+  SignedBreachAttestation,
+} from "./types.js";
+
+const READ_SOURCE_ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+export function isValidStellarAddress(address: string): boolean {
+  return StrKey.isValidEd25519PublicKey(address) || StrKey.isValidContract(address);
+}
 
 /**
  * Encodes a SignedBreachAttestation into a Soroban `ScVal` map with
@@ -80,7 +93,7 @@ export async function buildCreateSlaTx(params: {
   vaultContractId: string;
   provider: string;
   client: string;
-  oraclePubkeyHex: string;
+  oracleId: bigint | number;
   metricTypeIndex: number;
   thresholdBps: number;
   rebateBpsPerUnit: number;
@@ -91,7 +104,6 @@ export async function buildCreateSlaTx(params: {
   const server = new rpc.Server(params.rpcUrl);
   const account = await server.getAccount(params.provider);
   const contract = new Contract(params.vaultContractId);
-  const pubBytes = hexToBytes(params.oraclePubkeyHex);
 
   const tx = new TransactionBuilder(account, {
     fee: "100000",
@@ -102,9 +114,7 @@ export async function buildCreateSlaTx(params: {
         "create_sla",
         new Address(params.provider).toScVal(),
         new Address(params.client).toScVal(),
-        xdr.ScVal.scvBytes(
-          pubBytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0],
-        ),
+        nativeToScVal(BigInt(params.oracleId), { type: "u64" }),
         xdr.ScVal.scvU32(params.metricTypeIndex),
         nativeToScVal(params.thresholdBps, { type: "u32" }),
         nativeToScVal(params.rebateBpsPerUnit, { type: "u32" }),
@@ -118,6 +128,243 @@ export async function buildCreateSlaTx(params: {
 
   const prepared = await server.prepareTransaction(tx);
   return { xdr: prepared.toXDR() };
+}
+
+async function buildPreparedContractTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  contractId: string;
+  sourceAccount: string;
+  method: string;
+  args: xdr.ScVal[];
+}): Promise<{ xdr: string }> {
+  const server = new rpc.Server(params.rpcUrl);
+  const account = await server.getAccount(params.sourceAccount);
+  const contract = new Contract(params.contractId);
+
+  const tx = new TransactionBuilder(account, {
+    fee: "100000",
+    networkPassphrase: params.networkPassphrase,
+  })
+    .addOperation(contract.call(params.method, ...params.args))
+    .setTimeout(120)
+    .build();
+
+  const prepared = await server.prepareTransaction(tx);
+  return { xdr: prepared.toXDR() };
+}
+
+export function buildTopUpCollateralTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+  provider: string;
+  slaId: bigint | number;
+  amount: string | bigint;
+}): Promise<{ xdr: string }> {
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    sourceAccount: params.provider,
+    method: "top_up_collateral",
+    args: [
+      nativeToScVal(BigInt(params.slaId), { type: "u64" }),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
+  });
+}
+
+export function buildReleaseCollateralTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+  provider: string;
+  slaId: bigint | number;
+}): Promise<{ xdr: string }> {
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    sourceAccount: params.provider,
+    method: "release_collateral",
+    args: [nativeToScVal(BigInt(params.slaId), { type: "u64" })],
+  });
+}
+
+export function buildCancelSlaTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+  provider: string;
+  slaId: bigint | number;
+}): Promise<{ xdr: string }> {
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    sourceAccount: params.provider,
+    method: "cancel_sla",
+    args: [nativeToScVal(BigInt(params.slaId), { type: "u64" })],
+  });
+}
+
+export function buildRegisterOracleTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  registryContractId: string;
+  owner: string;
+  name: string;
+  category: string;
+  pubkeyHex: string;
+}): Promise<{ xdr: string }> {
+  const pubBytes = hexToBytes(params.pubkeyHex);
+  if (pubBytes.length !== 32) {
+    throw new Error(`Expected 32-byte oracle pubkey, got ${pubBytes.length}`);
+  }
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.registryContractId,
+    sourceAccount: params.owner,
+    method: "register_oracle",
+    args: [
+      new Address(params.owner).toScVal(),
+      nativeToScVal(params.name, { type: "string" }),
+      nativeToScVal(params.category, { type: "string" }),
+      xdr.ScVal.scvBytes(
+        pubBytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0],
+      ),
+    ],
+  });
+}
+
+export function buildRotateOracleKeyTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  registryContractId: string;
+  owner: string;
+  oracleId: bigint | number;
+  newPubkeyHex: string;
+}): Promise<{ xdr: string }> {
+  const pubBytes = hexToBytes(params.newPubkeyHex);
+  if (pubBytes.length !== 32) {
+    throw new Error(`Expected 32-byte oracle pubkey, got ${pubBytes.length}`);
+  }
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.registryContractId,
+    sourceAccount: params.owner,
+    method: "rotate_pubkey",
+    args: [
+      nativeToScVal(BigInt(params.oracleId), { type: "u64" }),
+      xdr.ScVal.scvBytes(
+        pubBytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0],
+      ),
+    ],
+  });
+}
+
+export function buildSetOracleStatusTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  registryContractId: string;
+  caller: string;
+  oracleId: bigint | number;
+  active: boolean;
+}): Promise<{ xdr: string }> {
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.registryContractId,
+    sourceAccount: params.caller,
+    method: "set_oracle_status",
+    args: [
+      new Address(params.caller).toScVal(),
+      nativeToScVal(BigInt(params.oracleId), { type: "u64" }),
+      nativeToScVal(params.active, { type: "bool" }),
+    ],
+  });
+}
+
+export async function simulateContractRead<T = unknown>(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  contractId: string;
+  method: string;
+  args?: xdr.ScVal[];
+  sourceAccount?: string;
+}): Promise<T> {
+  const server = new rpc.Server(params.rpcUrl);
+  const source = params.sourceAccount ?? READ_SOURCE_ACCOUNT;
+  let account;
+  try {
+    account = await server.getAccount(source);
+  } catch {
+    const { Account } = await import("@stellar/stellar-sdk");
+    account = new Account(source, "0");
+  }
+  const contract = new Contract(params.contractId);
+  const tx = new TransactionBuilder(account, {
+    fee: "100",
+    networkPassphrase: params.networkPassphrase,
+  })
+    .addOperation(contract.call(params.method, ...(params.args ?? [])))
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Soroban simulation failed: ${sim.error}`);
+  }
+  if (!sim.result) {
+    throw new Error(`Soroban simulation returned no result for ${params.method}`);
+  }
+  return scValToNative(sim.result.retval) as T;
+}
+
+export function fetchOnChainSla(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+  slaId: bigint | number;
+}): Promise<OnChainSla> {
+  return simulateContractRead<OnChainSla>({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    method: "get_sla",
+    args: [nativeToScVal(BigInt(params.slaId), { type: "u64" })],
+  });
+}
+
+export function fetchOnChainConfig(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+}): Promise<OnChainConfig> {
+  return simulateContractRead<OnChainConfig>({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    method: "get_config",
+  });
+}
+
+export function fetchOnChainOracle(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  registryContractId: string;
+  oracleId: bigint | number;
+}): Promise<OnChainOracle> {
+  return simulateContractRead<OnChainOracle>({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.registryContractId,
+    method: "get_oracle",
+    args: [nativeToScVal(BigInt(params.oracleId), { type: "u64" })],
+  });
 }
 
 export async function submitSignedTx(params: {

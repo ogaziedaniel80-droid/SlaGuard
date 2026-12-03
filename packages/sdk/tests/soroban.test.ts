@@ -1,7 +1,7 @@
-import { scValToNative, xdr } from "@stellar/stellar-sdk";
+import { Keypair, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { generateOracleKeypair, signBreachAttestation } from "../src/index.js";
-import { attestationToScVal } from "../src/soroban.js";
+import { attestationToScVal, isValidStellarAddress } from "../src/soroban.js";
 
 describe("Soroban ScVal BreachAttestation encoding", () => {
   it("encodes SignedBreachAttestation into alphabetically sorted ScMap", async () => {
@@ -34,5 +34,17 @@ describe("Soroban ScVal BreachAttestation encoding", () => {
     expect(native.sla_id).toBe(1n);
     expect(native.breach_units).toBe(2);
     expect(native.observed_value).toBe(9850n);
+  });
+
+  it("validates Stellar G-addresses and C-contract addresses", () => {
+    const validAccount = Keypair.random().publicKey();
+    expect(isValidStellarAddress(validAccount)).toBe(true);
+    expect(
+      isValidStellarAddress("CDFLSJKDOFD4UQDGU33TBFKOYXZAUUGIUEZFLEIP7B5XO6YG42S3FJNH"),
+    ).toBe(true);
+    expect(
+      isValidStellarAddress("GPROVIDERCLOUD1SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"),
+    ).toBe(false);
+    expect(isValidStellarAddress("")).toBe(false);
   });
 });

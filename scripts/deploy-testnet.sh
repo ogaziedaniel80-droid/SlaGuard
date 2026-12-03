@@ -12,6 +12,8 @@ echo "==> Funding $SOURCE_ACCOUNT on $NETWORK (if needed)..."
 stellar keys fund "$SOURCE_ACCOUNT" --network "$NETWORK" >/dev/null 2>&1 || true
 
 if [[ -z "$TOKEN_ID" ]]; then
+  echo "⚠️  USDC_TOKEN_ID is unset; falling back to native XLM SAC."
+  echo "   For Testnet USDC, pass USDC_TOKEN_ID=\$(stellar contract id asset --asset USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 --network testnet)"
   TOKEN_ID="$(stellar contract id asset --asset native --network "$NETWORK")"
 fi
 
@@ -51,6 +53,7 @@ stellar contract invoke \
   --admin "$ADMIN_ADDR" \
   --token "$TOKEN_ID" \
   --treasury "$TREASURY" \
+  --oracle_registry "$ORACLE_REGISTRY_ID" \
   --fee_bps "$FEE_BPS" \
   --domain_id "$DOMAIN_ID"
 

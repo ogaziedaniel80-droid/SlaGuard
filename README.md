@@ -30,10 +30,18 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active : create_sla(provider, client, oracle_pubkey, collateral, start, end)
+    [*] --> Active : create_sla(provider, client, oracle_id, collateral, start, end)
     Active --> Active : top_up_collateral / submit_breach_attestation (monotonic nonce)
+    Active --> Cancelled : cancel_sla() before start_time (0 rebated)
     Active --> Settled : release_collateral() after end_time + 24h reporting grace
 ```
+
+### Contract Capabilities
+- **`oracle-registry`**: `initialize`, `register_oracle`, `rotate_pubkey`, `set_oracle_status`, `get_oracle`, `is_active`, `oracle_count`
+- **`sla-vault`**:
+  - Enforces live `oracle-registry` status and pubkey lookup on `create_sla` and `submit_breach_attestation` (key rotations and deactivations apply immediately).
+  - Validates `attested_at <= ledger.timestamp()`, `observed_value` against `metric_type` & `threshold_bps`, and non-exhausted collateral.
+  - Supports `cancel_sla` prior to `start_time` and admin controls (`update_config`, `set_admin`, `set_paused`, `upgrade`).
 
 ---
 
@@ -109,7 +117,12 @@ pnpm dev:api
 pnpm dev:web
 ```
 
-### 4. Docker Compose (Production)
+### 4. API Endpoints & Environment Variables
+- **REST & Sandbox**: `/api/health`, `/api/stats`, `/api/oracles`, `/api/slas`, `/api/slas/:id/{topup,attest,simulate-breach,release,cancel}`, `/api/telemetry/ingest`, `/api/rebates`, `/api/events`
+- **Soroban Transaction Builders**: `/api/tx/{create-sla,topup,release,cancel,register-oracle,submit-breach}` (returns unsigned XDR for Freighter signing) and `/api/tx/submit` (broadcasts signed XDR & triggers indexer poll).
+- **Environment**: Copy `.env.example` to `.env` for local overrides. Key variables include `RELAYER_SECRET_KEY`, `ORACLE_PRIVATE_KEY`, `API_KEY`, `CORS_ORIGIN`, `SEED_DEMO`, `ENABLE_DEMO_ENDPOINTS`, and `INDEXER_START_LEDGER`.
+
+### 5. Docker Compose (Production)
 ```bash
 docker compose up --build -d
 ```

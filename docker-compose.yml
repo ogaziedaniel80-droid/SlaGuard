@@ -4,7 +4,10 @@ services:
       context: .
       dockerfile: Dockerfile.api
     env_file:
-      - .env.example
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
     environment:
       PORT: "4020"
       DB_PATH: "/data/slaguard.db"

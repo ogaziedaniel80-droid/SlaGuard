@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { Activity, Layers, PlusCircle, Shield, Terminal, Wallet } from "lucide-react";
+import {
+  Activity,
+  Layers,
+  LogOut,
+  PlusCircle,
+  Radio,
+  Shield,
+  Terminal,
+  Wallet,
+} from "lucide-react";
 import { CreateSlaForm } from "./components/CreateSlaForm.tsx";
+import { OracleManager } from "./components/OracleManager.tsx";
 import { RebateExplorer } from "./components/RebateExplorer.tsx";
 import { SlaPortfolio } from "./components/SlaPortfolio.tsx";
 import { TelemetrySimulator } from "./components/TelemetrySimulator.tsx";
@@ -12,11 +22,14 @@ import {
   type Rebate,
   type SlaAgreement,
 } from "./lib/api.ts";
-import { connectStellarWallet, shortAddress, type ConnectedWallet } from "./lib/wallet.ts";
+import {
+  connectDemoWallet,
+  connectStellarWallet,
+  shortAddress,
+  type ConnectedWallet,
+} from "./lib/wallet.ts";
 
-type Tab = "portfolio" | "create" | "simulator" | "explorer";
-
-const DEFAULT_WALLET = "GPROVIDERCLOUD1SLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+type Tab = "portfolio" | "create" | "oracles" | "simulator" | "explorer";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("portfolio");
@@ -52,14 +65,35 @@ export default function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  const isOnChainMode = stats?.indexer.mode === "soroban-rpc";
+  const enableDemoEndpoints = stats?.enableDemoEndpoints ?? true;
+  const networkPassphrase =
+    stats?.networkPassphrase ?? "Test SDF Network ; September 2015";
+  const networkMismatch =
+    wallet?.source === "freighter" &&
+    wallet.networkPassphrase &&
+    wallet.networkPassphrase !== networkPassphrase;
+
   const handleConnect = async () => {
-    setWallet(await connectStellarWallet());
+    try {
+      const freighter = await connectStellarWallet();
+      if (freighter) {
+        setWallet(freighter);
+      } else if (!isOnChainMode) {
+        setWallet(connectDemoWallet());
+      } else {
+        setError("Freighter wallet extension not detected. Install Freighter to sign on-chain transactions.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to connect wallet");
+    }
   };
 
   const nav: { id: Tab; label: string; icon: typeof Activity }[] = [
     { id: "portfolio", label: "SLA Portfolio", icon: Activity },
     { id: "create", label: "Post SLA Collateral", icon: PlusCircle },
-    { id: "simulator", label: "Telemetry Breach Simulator", icon: Terminal },
+    { id: "oracles", label: "Oracles", icon: Radio },
+    { id: "simulator", label: "Telemetry & Attestations", icon: Terminal },
     { id: "explorer", label: "Rebates & Events", icon: Layers },
   ];
 
@@ -97,6 +131,15 @@ export default function App() {
               <Wallet className="h-4 w-4 text-amber-400" />
               {wallet ? `${shortAddress(wallet.address)} (${wallet.source})` : "Connect Stellar Wallet"}
             </button>
+            {wallet && (
+              <button
+                onClick={() => setWallet(null)}
+                title="Disconnect wallet"
+                className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-400 hover:text-white"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -125,10 +168,19 @@ export default function App() {
           </div>
         )}
 
+        {networkMismatch && (
+          <div className="mb-6 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            Freighter network mismatch: wallet is on{" "}
+            <code>{wallet.networkPassphrase}</code>, but backend expects{" "}
+            <code>{networkPassphrase}</code>.
+          </div>
+        )}
+
         {tab === "portfolio" && (
           <SlaPortfolio
             stats={stats}
             slas={slas}
+            wallet={wallet}
             onChanged={refreshAll}
             onGoSimulator={() => setTab("simulator")}
           />
@@ -137,7 +189,9 @@ export default function App() {
         {tab === "create" && (
           <CreateSlaForm
             oracles={oracles}
-            walletAddress={wallet?.address ?? DEFAULT_WALLET}
+            wallet={wallet}
+            isOnChainMode={isOnChainMode}
+            networkPassphrase={networkPassphrase}
             onCreated={async () => {
               await refreshAll();
               setTab("portfolio");
@@ -145,8 +199,25 @@ export default function App() {
           />
         )}
 
+        {tab === "oracles" && (
+          <OracleManager
+            oracles={oracles}
+            wallet={wallet}
+            isOnChainMode={isOnChainMode}
+            networkPassphrase={networkPassphrase}
+            onChanged={refreshAll}
+          />
+        )}
+
         {tab === "simulator" && (
-          <TelemetrySimulator slas={slas} onBreachSettled={refreshAll} />
+          <TelemetrySimulator
+            slas={slas}
+            wallet={wallet}
+            isOnChainMode={isOnChainMode}
+            enableDemoEndpoints={enableDemoEndpoints}
+            networkPassphrase={networkPassphrase}
+            onBreachSettled={refreshAll}
+          />
         )}
 
         {tab === "explorer" && (

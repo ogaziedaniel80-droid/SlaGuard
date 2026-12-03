@@ -22,7 +22,7 @@ export interface SlaAgreement {
   last_nonce: number;
   start_time: number;
   end_time: number;
-  status: "Active" | "Settled";
+  status: "Active" | "Settled" | "Cancelled";
 }
 
 export interface Rebate {
@@ -56,6 +56,10 @@ export interface DashboardStats {
   totalRebatedStroops: string;
   remainingCollateralStroops: string;
   domainId: string;
+  networkPassphrase: string;
+  oracleRegistryContractId: string;
+  slaVaultContractId: string;
+  enableDemoEndpoints: boolean;
   indexer: {
     mode: "soroban-rpc" | "sandbox";
     running: boolean;
@@ -82,6 +86,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStats: () => requestJson<DashboardStats>("/api/stats"),
   getOracles: () => requestJson<{ oracles: Oracle[] }>("/api/oracles"),
+  registerOracle: (payload: { name: string; category: string; pubkey: string }) =>
+    requestJson<{ oracle: Oracle }>("/api/oracles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   getSlas: () => requestJson<{ slas: SlaAgreement[] }>("/api/slas"),
   createSla: (payload: {
     title: string;
@@ -104,6 +113,20 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ amountStroops }),
     }),
+  submitAttestation: (
+    id: number,
+    payload: {
+      breachUnits: number;
+      observedValue: string;
+      nonce: number;
+      attestedAt: number;
+      signature: string;
+    },
+  ) =>
+    requestJson<{ rebate: Rebate; sla: SlaAgreement }>(`/api/slas/${id}/attest`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   simulateBreach: (id: number, breachUnits: number, observedValue: string) =>
     requestJson<{
       rebate: Rebate;
@@ -113,6 +136,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ breachUnits, observedValue }),
     }),
+  ingestTelemetry: (slaId: number, observedValue: string, breachUnits: number) =>
+    requestJson<{
+      breached: boolean;
+      rebate?: Rebate;
+      sla?: SlaAgreement;
+      attestation?: Record<string, unknown>;
+    }>("/api/telemetry/ingest", {
+      method: "POST",
+      body: JSON.stringify({ slaId, observedValue, breachUnits }),
+    }),
   releaseCollateral: (id: number, forceEnd = false) =>
     requestJson<{ sla: SlaAgreement; releasedAmountStroops: string }>(
       `/api/slas/${id}/release`,
@@ -121,6 +154,68 @@ export const api = {
         body: JSON.stringify({ forceEnd }),
       },
     ),
+  cancelSla: (id: number) =>
+    requestJson<{ sla: SlaAgreement; refundedAmountStroops: string }>(
+      `/api/slas/${id}/cancel`,
+      { method: "POST" },
+    ),
+  buildCreateSlaTx: (payload: {
+    provider: string;
+    client: string;
+    oracleId: number;
+    metricType: "CloudUptime" | "FreightDelivery" | "ColdChainTemp";
+    thresholdBps: number;
+    rebateBpsPerUnit: number;
+    collateralStroops: string;
+    durationDays: number;
+  }) =>
+    requestJson<{ xdr: string }>("/api/tx/create-sla", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildTopUpTx: (payload: { provider: string; slaId: number; amountStroops: string }) =>
+    requestJson<{ xdr: string }>("/api/tx/topup", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildReleaseTx: (payload: { provider: string; slaId: number }) =>
+    requestJson<{ xdr: string }>("/api/tx/release", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildCancelTx: (payload: { provider: string; slaId: number }) =>
+    requestJson<{ xdr: string }>("/api/tx/cancel", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildRegisterOracleTx: (payload: {
+    owner: string;
+    name: string;
+    category: string;
+    pubkey: string;
+  }) =>
+    requestJson<{ xdr: string }>("/api/tx/register-oracle", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildSubmitBreachTx: (payload: {
+    submitter: string;
+    slaId: number;
+    breachUnits: number;
+    observedValue: string;
+    nonce: number;
+    attestedAt: number;
+    signature: string;
+  }) =>
+    requestJson<{ xdr: string }>("/api/tx/submit-breach", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitSignedTx: (signedXdr: string) =>
+    requestJson<{ hash: string; status: string; ledger?: number }>("/api/tx/submit", {
+      method: "POST",
+      body: JSON.stringify({ signedXdr }),
+    }),
   getRebates: () => requestJson<{ rebates: Rebate[] }>("/api/rebates"),
   getEvents: () => requestJson<{ events: ChainEvent[] }>("/api/events"),
 };

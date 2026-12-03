@@ -2,54 +2,110 @@ import { STROOPS_PER_USDC } from "@slaguard/sdk";
 import { PlusCircle } from "lucide-react";
 import { useState } from "react";
 import { api, type Oracle } from "../lib/api.ts";
+import {
+  DEMO_CLIENT_ADDRESS,
+  signWithFreighter,
+  type ConnectedWallet,
+} from "../lib/wallet.ts";
 
 interface CreateSlaFormProps {
   oracles: Oracle[];
-  walletAddress: string;
+  wallet: ConnectedWallet | null;
+  isOnChainMode: boolean;
+  networkPassphrase: string;
   onCreated: () => Promise<void>;
 }
 
+const DEFAULT_THRESHOLD_BY_METRIC: Record<
+  "CloudUptime" | "ColdChainTemp" | "FreightDelivery",
+  { bps: string; label: string }
+> = {
+  CloudUptime: { bps: "9990", label: ">= 99.90% uptime" },
+  ColdChainTemp: { bps: "800", label: "<= 8.0°C continuous" },
+  FreightDelivery: { bps: "2400", label: "<= 24h port clearance" },
+};
+
 export function CreateSlaForm({
   oracles,
-  walletAddress,
+  wallet,
+  isOnChainMode,
+  networkPassphrase,
   onCreated,
 }: CreateSlaFormProps) {
   const [title, setTitle] = useState("");
-  const [client, setClient] = useState("GCLIENTNEWB2BSLAGUARDXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
+  const [client, setClient] = useState(DEMO_CLIENT_ADDRESS);
   const [oracleId, setOracleId] = useState(oracles[0]?.id ?? 1);
-  const [metricType, setMetricType] = useState<"CloudUptime" | "FreightDelivery" | "ColdChainTemp">("CloudUptime");
-  const [thresholdLabel, setThresholdLabel] = useState(">= 99.99% uptime");
+  const [metricType, setMetricType] = useState<
+    "CloudUptime" | "FreightDelivery" | "ColdChainTemp"
+  >("CloudUptime");
+  const [thresholdLabel, setThresholdLabel] = useState(">= 99.90% uptime");
+  const [thresholdBps, setThresholdBps] = useState("9990");
   const [rebatePct, setRebatePct] = useState("5");
   const [collateralUsdc, setCollateralUsdc] = useState("2500");
   const [durationDays, setDurationDays] = useState("30");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const handleMetricChange = (next: typeof metricType) => {
+    setMetricType(next);
+    const preset = DEFAULT_THRESHOLD_BY_METRIC[next];
+    setThresholdBps(preset.bps);
+    setThresholdLabel(preset.label);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setMsg(null);
+    setErrMsg(null);
     try {
       const collateralStroops = (
         BigInt(Math.round(Number(collateralUsdc))) * STROOPS_PER_USDC
       ).toString();
-      await api.createSla({
-        title,
-        provider: walletAddress,
-        client,
-        oracleId,
-        metricType,
-        thresholdLabel,
-        thresholdBps: 9990,
-        rebateBpsPerUnit: Math.round(Number(rebatePct) * 100),
-        collateralStroops,
-        durationDays: Number(durationDays),
-      });
+      const parsedThresholdBps = Math.round(Number(thresholdBps));
+      const rebateBpsPerUnit = Math.round(Number(rebatePct) * 100);
+      const days = Number(durationDays);
+
+      if (isOnChainMode) {
+        if (!wallet || wallet.source !== "freighter") {
+          throw new Error("Connect Freighter wallet to sign on-chain SLA creation");
+        }
+        const { xdr } = await api.buildCreateSlaTx({
+          provider: wallet.address,
+          client,
+          oracleId,
+          metricType,
+          thresholdBps: parsedThresholdBps,
+          rebateBpsPerUnit,
+          collateralStroops,
+          durationDays: days,
+        });
+        const signedXdr = await signWithFreighter(xdr, networkPassphrase, wallet.address);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setMsg(`On-chain SLA created! Tx: ${submitted.hash}`);
+      } else {
+        if (!wallet) {
+          throw new Error("Connect a wallet (Freighter or Demo) first");
+        }
+        await api.createSla({
+          title,
+          provider: wallet.address,
+          client,
+          oracleId,
+          metricType,
+          thresholdLabel,
+          thresholdBps: parsedThresholdBps,
+          rebateBpsPerUnit,
+          collateralStroops,
+          durationDays: days,
+        });
+        setMsg("SLA agreement created and collateral locked in sandbox.");
+      }
       setTitle("");
-      setMsg("SLA agreement created and USDC collateral locked.");
       await onCreated();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : "Failed to create SLA");
+      setErrMsg(err instanceof Error ? err.message : "Failed to create SLA");
     } finally {
       setBusy(false);
     }
@@ -60,11 +116,16 @@ export function CreateSlaForm({
       onSubmit={handleSubmit}
       className="mx-auto max-w-2xl space-y-4 rounded-xl border border-slate-800 bg-slate-900/60 p-6"
     >
-      <h2 className="text-base font-semibold text-white">
-        Post USDC Collateral for New B2B SLA
-      </h2>
+      <div className="flex items-center justify-between">
+        <h2 className="text-base font-semibold text-white">
+          Post USDC Collateral for New B2B SLA
+        </h2>
+        <span className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-amber-300">
+          {isOnChainMode ? "On-Chain (Freighter)" : "Sandbox Mode"}
+        </span>
+      </div>
       <p className="text-xs text-slate-400">
-        Lock collateral in `sla-vault` and bind a verified telemetry oracle pubkey to enforce automatic rebates.
+        Lock collateral in `sla-vault` and bind a verified telemetry oracle from `oracle-registry` to enforce automatic rebates.
       </p>
 
       <div>
@@ -83,7 +144,7 @@ export function CreateSlaForm({
           <label className="block text-xs text-slate-300">Metric Type</label>
           <select
             value={metricType}
-            onChange={(e) => setMetricType(e.target.value as typeof metricType)}
+            onChange={(e) => handleMetricChange(e.target.value as typeof metricType)}
             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
           >
             <option value="CloudUptime">CloudUptime</option>
@@ -100,7 +161,7 @@ export function CreateSlaForm({
           >
             {oracles.map((o) => (
               <option key={o.id} value={o.id}>
-                {o.name} ({o.category})
+                #{o.id} {o.name} ({o.category})
               </option>
             ))}
           </select>
@@ -117,7 +178,7 @@ export function CreateSlaForm({
         />
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2">
         <div>
           <label className="block text-xs text-slate-300">Threshold Label</label>
           <input
@@ -128,10 +189,26 @@ export function CreateSlaForm({
           />
         </div>
         <div>
+          <label className="block text-xs text-slate-300">
+            Threshold Value (bps / metric units)
+          </label>
+          <input
+            type="number"
+            min="1"
+            required
+            value={thresholdBps}
+            onChange={(e) => setThresholdBps(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+          />
+        </div>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-3">
+        <div>
           <label className="block text-xs text-slate-300">Collateral (USDC)</label>
           <input
             type="number"
-            min="10"
+            min="1"
             value={collateralUsdc}
             onChange={(e) => setCollateralUsdc(e.target.value)}
             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -148,18 +225,17 @@ export function CreateSlaForm({
             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
           />
         </div>
-      </div>
-
-      <div>
-        <label className="block text-xs text-slate-300">Coverage Window (Days)</label>
-        <input
-          type="number"
-          min="1"
-          max="365"
-          value={durationDays}
-          onChange={(e) => setDurationDays(e.target.value)}
-          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-        />
+        <div>
+          <label className="block text-xs text-slate-300">Coverage Window (Days)</label>
+          <input
+            type="number"
+            min="1"
+            max="365"
+            value={durationDays}
+            onChange={(e) => setDurationDays(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+          />
+        </div>
       </div>
 
       <button
@@ -168,10 +244,11 @@ export function CreateSlaForm({
         className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
       >
         <PlusCircle className="h-4 w-4" />
-        Lock SLA Collateral
+        {isOnChainMode ? "Sign & Lock Collateral On-Chain" : "Lock SLA Collateral"}
       </button>
 
       {msg && <p className="text-xs text-emerald-300">{msg}</p>}
+      {errMsg && <p className="text-xs text-rose-300">{errMsg}</p>}
     </form>
   );
 }

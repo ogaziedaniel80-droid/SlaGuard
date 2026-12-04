@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a bug in SlaGuard contracts, SDK, API, web dashboard, or ops
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill out the details below so maintainers can reproduce and resolve it quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      description: Which part of the SlaGuard repository is affected?
+      options:
+        - contracts/sla-vault
+        - contracts/oracle-registry
+        - packages/sdk
+        - apps/api
+        - apps/web
+        - ops/ci/docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Steps to Reproduce
+      description: Describe what happened and provide minimal steps to reproduce the issue.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what actually happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Please share your runtime versions and target network.
+      placeholder: |
+        - OS: (e.g., Ubuntu 24.04 / macOS 15)
+        - Node.js / pnpm: (e.g., Node 24.x / pnpm 12.x)
+        - Rust / Stellar CLI: (e.g., rustc 1.8x / stellar 22.x)
+        - Mode: (e.g., Stellar Testnet / Local Sandbox)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Transaction Hash, or Screenshots
+      description: Optional error logs, Soroban transaction hash, or screenshots.
+      render: shell
+    validations:
+      required: false

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Reporting
+    url: https://github.com/ogaziedaniel80-droid/SlaGuard/security/advisories/new
+    about: Please report security vulnerabilities privately via GitHub Security Advisories (do not open a public issue).
+  - name: Documentation & Architecture
+    url: https://github.com/ogaziedaniel80-droid/SlaGuard/blob/main/README.md
+    about: Review the system architecture, 80-byte attestation spec, and local quickstart before opening an issue.

@@ -3,6 +3,15 @@
   "private": true,
   "version": "0.1.0",
   "description": "SlaGuard — SLA Collateral & Automated Rebate Protocol on Stellar/Soroban",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ogaziedaniel80-droid/SlaGuard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ogaziedaniel80-droid/SlaGuard/issues"
+  },
+  "homepage": "https://github.com/ogaziedaniel80-droid/SlaGuard#readme",
   "packageManager": "pnpm@12.23.0",
   "engines": {
     "node": ">=22.0.0"
@@ -10,9 +19,14 @@
   "scripts": {
     "build": "pnpm -r build",
     "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
     "dev:api": "pnpm --filter @slaguard/api dev",
     "dev:web": "pnpm --filter @slaguard/web dev",
     "contracts:test": "cargo test",
-    "contracts:build": "stellar contract build"
+    "contracts:build": "stellar contract build",
+    "contracts:fmt": "cargo fmt --all",
+    "contracts:fmt:check": "cargo fmt --all -- --check",
+    "contracts:clippy": "cargo clippy --workspace --all-targets",
+    "verify": "pnpm --filter @slaguard/sdk build && pnpm -r typecheck && pnpm -r test && pnpm -r build && cargo test"
   }
 }

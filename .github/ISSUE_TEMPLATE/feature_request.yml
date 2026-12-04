@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a new feature, protocol enhancement, or roadmap item
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for SlaGuard? Share your proposal below. Check the [Roadmap](https://github.com/ogaziedaniel80-droid/SlaGuard#roadmap) to see what is already planned.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem or use case does this feature address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the proposed design, API/contract changes, or UX flow.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: components
+    attributes:
+      label: Affected Components
+      options:
+        - label: contracts/sla-vault
+        - label: contracts/oracle-registry
+        - label: packages/sdk
+        - label: apps/api
+        - label: apps/web
+        - label: ops/ci/docs
+
+  - type: dropdown
+    id: roadmap
+    attributes:
+      label: Roadmap Phase Alignment (Optional)
+      options:
+        - Not sure / General improvement
+        - Phase 2 — Multi-Oracle Quorum & Telemetry Adapters
+        - Phase 3 — Mainnet USDC Launch & Security Audit
+        - Phase 4 — Enterprise Integrations & Governance
+    validations:
+      required: false

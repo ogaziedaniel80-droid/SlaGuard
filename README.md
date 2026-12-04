@@ -2,6 +2,7 @@
 
 **SLA Collateral & Automated Oracle-Attested Rebate Protocol on Stellar / Soroban**
 
+[![CI](https://github.com/ogaziedaniel80-droid/SlaGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/ogaziedaniel80-droid/SlaGuard/actions/workflows/ci.yml)
 [![Soroban SDK 28](https://img.shields.io/badge/Soroban%20SDK-28.0.0-f59e0b?style=flat-square)](https://developers.stellar.org/docs/build/smart-contracts)
 [![Stellar Testnet](https://img.shields.io/badge/Stellar-Testnet%20Live-10b981?style=flat-square)](https://lab.stellar.org/r/testnet/contract/CDFLSJKDOFD4UQDGU33TBFKOYXZAUUGIUEZFLEIP7B5XO6YG42S3FJNH)
 [![Node.js >=22](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?style=flat-square)](https://nodejs.org)
@@ -152,6 +153,17 @@ docker compose up --build -d
 - [ ] Multi-asset collateral support (USDC, EURC, tokenized treasuries) and yield-bearing escrow
 - [ ] ERP/billing connectors (NetSuite, SAP, Stripe Invoicing) for automated B2B credit-note reconciliation
 - [ ] Decentralized oracle staking, slashing, and protocol fee governance
+
+---
+
+## Contributing
+
+Contributions are welcome! Please read the project's contributor documentation before opening an issue or pull request:
+
+- [Contributing Guide](CONTRIBUTING.md) — setup, verification (`pnpm verify`), coding conventions, and Rust/TypeScript parity rules
+- [Code of Conduct](CODE_OF_CONDUCT.md) — community standards
+- [Security Policy](SECURITY.md) — private vulnerability reporting
+- [Changelog](CHANGELOG.md) — release history
 
 ---
 

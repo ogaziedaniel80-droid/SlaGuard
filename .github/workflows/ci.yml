@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   contracts:
     name: Soroban Contracts (Test & WASM Build)
@@ -35,5 +39,6 @@ jobs:
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @slaguard/sdk build
+      - run: pnpm -r typecheck
       - run: pnpm -r test
       - run: pnpm -r build

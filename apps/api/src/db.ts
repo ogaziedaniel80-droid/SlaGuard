@@ -72,6 +72,12 @@ export interface ChainEventRow {
   created_at: number;
 }
 
+export interface TelemetryProbeRow {
+  sla_id: number;
+  url: string;
+  created_at: number;
+}
+
 export function formatThresholdLabel(
   metricType: SlaRow["metric_type"],
   thresholdBps: number,
@@ -159,6 +165,12 @@ export class SlaStore {
       CREATE TABLE IF NOT EXISTS indexer_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS telemetry_probes (
+        sla_id INTEGER PRIMARY KEY,
+        url TEXT NOT NULL,
+        created_at INTEGER NOT NULL
       );
     `);
 
@@ -495,6 +507,33 @@ export class SlaStore {
         "INSERT INTO indexer_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       )
       .run(key, value);
+  }
+
+  listProbes(): TelemetryProbeRow[] {
+    return this.db
+      .prepare("SELECT * FROM telemetry_probes ORDER BY sla_id ASC")
+      .all() as unknown as TelemetryProbeRow[];
+  }
+
+  upsertProbe(slaId: number, url: string): TelemetryProbeRow {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        `INSERT INTO telemetry_probes (sla_id, url, created_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(sla_id) DO UPDATE SET url = excluded.url`,
+      )
+      .run(slaId, url, now);
+    return this.db
+      .prepare("SELECT * FROM telemetry_probes WHERE sla_id = ?")
+      .get(slaId) as unknown as TelemetryProbeRow;
+  }
+
+  deleteProbe(slaId: number): boolean {
+    const res = this.db
+      .prepare("DELETE FROM telemetry_probes WHERE sla_id = ?")
+      .run(slaId);
+    return Number(res.changes) > 0;
   }
 
   close(): void {

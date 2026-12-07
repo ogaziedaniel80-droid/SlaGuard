@@ -87,6 +87,16 @@ const TelemetryIngestSchema = z.object({
   breachUnits: z.number().int().min(1).max(100).default(1),
 });
 
+const TelemetryProbeSchema = z.object({
+  slaId: z.number().int().positive(),
+  url: z
+    .string()
+    .url()
+    .refine((u) => u.startsWith("http://") || u.startsWith("https://"), {
+      message: "Probe URL must use http:// or https://",
+    }),
+});
+
 const TxCreateSlaSchema = z.object({
   provider: StellarAddressSchema,
   client: StellarAddressSchema,
@@ -583,6 +593,33 @@ export function registerSlaRoutes(
       attestation: out.attestation,
       ...(out.result?.body as object | undefined),
     };
+  });
+
+  app.get("/api/telemetry/probes", async () => ({
+    probes: telemetryWorker ? telemetryWorker.listProbes() : store.listProbes(),
+  }));
+
+  app.post("/api/telemetry/probes", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const parsed = TelemetryProbeSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const sla = store.getSla(parsed.data.slaId);
+    if (!sla) return reply.code(404).send({ error: "SLA not found" });
+
+    const probe = telemetryWorker
+      ? telemetryWorker.registerProbe(parsed.data.slaId, parsed.data.url)
+      : store.upsertProbe(parsed.data.slaId, parsed.data.url);
+    return reply.code(201).send({ probe });
+  });
+
+  app.delete("/api/telemetry/probes/:slaId", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const slaId = Number((request.params as { slaId: string }).slaId);
+    const removed = telemetryWorker
+      ? telemetryWorker.removeProbe(slaId)
+      : store.deleteProbe(slaId);
+    if (!removed) return reply.code(404).send({ error: "Probe not found" });
+    return { deleted: true, slaId };
   });
 
   // Soroban unsigned XDR transaction builders + signed XDR submitter

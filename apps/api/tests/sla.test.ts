@@ -421,4 +421,38 @@ describe("SlaGuard API & Telemetry Oracle", () => {
     expect(blockedRes.statusCode).toBe(400);
     expect(blockedRes.json().error).toBe("oracle_inactive");
   });
+
+  it("persists telemetry probes via GET/POST/DELETE /api/telemetry/probes", async () => {
+    srv = await buildServer({ dbPath: ":memory:", seedDemo: true });
+    const { app } = srv;
+
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/telemetry/probes",
+      payload: { slaId: 1, url: "https://metrics.example.com/sla/1" },
+    });
+    expect(createRes.statusCode).toBe(201);
+    expect(createRes.json().probe.sla_id).toBe(1);
+
+    const listRes = await app.inject({
+      method: "GET",
+      url: "/api/telemetry/probes",
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json().probes).toHaveLength(1);
+    expect(listRes.json().probes[0].url).toBe("https://metrics.example.com/sla/1");
+
+    const delRes = await app.inject({
+      method: "DELETE",
+      url: "/api/telemetry/probes/1",
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json().deleted).toBe(true);
+
+    const listAfter = await app.inject({
+      method: "GET",
+      url: "/api/telemetry/probes",
+    });
+    expect(listAfter.json().probes).toHaveLength(0);
+  });
 });

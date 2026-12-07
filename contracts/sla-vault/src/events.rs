@@ -1,3 +1,4 @@
+use crate::types::MetricType;
 use soroban_sdk::{contractevent, Address, Env};
 
 #[contractevent(topics = ["sla", "new"])]
@@ -8,6 +9,8 @@ pub struct SlaCreated {
     pub provider: Address,
     pub client: Address,
     pub oracle_id: u64,
+    pub metric_type: MetricType,
+    pub threshold_bps: u32,
     pub collateral: i128,
     pub rebate_bps_per_unit: u32,
     pub start_time: u64,
@@ -77,6 +80,8 @@ pub fn emit_sla_created(
     provider: &Address,
     client: &Address,
     oracle_id: u64,
+    metric_type: MetricType,
+    threshold_bps: u32,
     collateral: i128,
     rebate_bps_per_unit: u32,
     start_time: u64,
@@ -87,6 +92,8 @@ pub fn emit_sla_created(
         provider: provider.clone(),
         client: client.clone(),
         oracle_id,
+        metric_type,
+        threshold_bps,
         collateral,
         rebate_bps_per_unit,
         start_time,

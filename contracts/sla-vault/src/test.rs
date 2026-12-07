@@ -59,6 +59,7 @@ struct Harness<'a> {
     registry: OracleRegistryContractClient<'a>,
     token: token::Client<'a>,
     admin: Address,
+    #[allow(dead_code)]
     oracle_owner: Address,
     provider: Address,
     sla_client: Address,

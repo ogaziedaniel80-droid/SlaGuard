@@ -129,6 +129,8 @@ impl SlaVaultContract {
             &provider,
             &client,
             oracle_id,
+            metric_type,
+            threshold_bps,
             collateral,
             rebate_bps_per_unit,
             start_time,
@@ -240,6 +242,9 @@ impl SlaVaultContract {
         } else {
             remaining
         };
+        if rebate <= 0 {
+            return Err(SlaError::InvalidAmount);
+        }
 
         let fee = rebate
             .checked_mul(config.fee_bps as i128)
@@ -398,6 +403,7 @@ impl SlaVaultContract {
         Ok(())
     }
 
+    #[allow(deprecated)]
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), SlaError> {
         let config = read_config(&env)?;
         config.admin.require_auth();

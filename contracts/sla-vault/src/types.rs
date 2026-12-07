@@ -13,6 +13,7 @@ pub struct Oracle {
     pub updated_at: u64,
 }
 
+#[allow(dead_code)]
 #[contractclient(name = "OracleRegistryClient")]
 pub trait OracleRegistryInterface {
     fn get_oracle(env: Env, oracle_id: u64) -> Oracle;

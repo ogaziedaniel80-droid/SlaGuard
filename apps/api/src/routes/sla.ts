@@ -10,6 +10,8 @@ import {
   buildCreateSlaTx,
   buildRegisterOracleTx,
   buildReleaseCollateralTx,
+  buildRotateOracleKeyTx,
+  buildSetOracleStatusTx,
   buildSubmitBreachTx,
   buildTopUpCollateralTx,
   isValidStellarAddress,
@@ -40,6 +42,14 @@ const CreateOracleSchema = z.object({
   pubkey: z.string().regex(/^[0-9a-fA-F]{64}$/),
 });
 
+const RotateOracleKeySchema = z.object({
+  newPubkey: z.string().regex(/^[0-9a-fA-F]{64}$/),
+});
+
+const SetOracleStatusSchema = z.object({
+  active: z.boolean(),
+});
+
 const CreateSlaSchema = z.object({
   title: z.string().min(3).max(120),
   provider: StellarAddressSchema,
@@ -50,6 +60,7 @@ const CreateSlaSchema = z.object({
   thresholdBps: z.number().int().positive().default(9990),
   rebateBpsPerUnit: z.number().int().min(1).max(10_000),
   collateralStroops: z.string().regex(/^\d+$/),
+  startTime: z.number().int().positive().optional(),
   durationDays: z.number().int().min(1).max(365).default(30),
 });
 
@@ -106,6 +117,18 @@ const TxRegisterOracleSchema = z.object({
   pubkey: z.string().regex(/^[0-9a-fA-F]{64}$/),
 });
 
+const TxRotateOracleKeySchema = z.object({
+  owner: StellarAddressSchema,
+  oracleId: z.number().int().positive(),
+  newPubkey: z.string().regex(/^[0-9a-fA-F]{64}$/),
+});
+
+const TxSetOracleStatusSchema = z.object({
+  caller: StellarAddressSchema,
+  oracleId: z.number().int().positive(),
+  active: z.boolean(),
+});
+
 const TxSubmitBreachSchema = z.object({
   submitter: StellarAddressSchema,
   slaId: z.number().int().positive(),
@@ -125,6 +148,16 @@ function requireApiKey(config: AppConfig, request: FastifyRequest, reply: Fastif
   const provided = request.headers["x-api-key"];
   if (provided !== config.apiKey) {
     void reply.code(401).send({ error: "Unauthorized: invalid or missing x-api-key" });
+    return false;
+  }
+  return true;
+}
+
+function requireSandboxMode(config: AppConfig, reply: FastifyReply): boolean {
+  if (config.slaVaultContractId && !config.enableDemoEndpoints) {
+    void reply.code(403).send({
+      error: "Sandbox mutation endpoints are disabled in on-chain mode; use /api/tx/* endpoints",
+    });
     return false;
   }
   return true;
@@ -162,6 +195,11 @@ export async function processAttestation(
     return { status: 400, body: { error: "threshold_not_breached" } };
   }
 
+  const oracle = store.getOracle(sla.oracle_id);
+  if (oracle && !oracle.active) {
+    return { status: 400, body: { error: "oracle_inactive" } };
+  }
+
   const valid = await verifyBreachAttestation(att, sla.oracle_pubkey);
   if (!valid) {
     return { status: 401, body: { error: "Invalid Ed25519 oracle signature" } };
@@ -180,7 +218,17 @@ export async function processAttestation(
   }
 
   let txHash = crypto.randomBytes(32).toString("hex");
-  if (config.slaVaultContractId && config.relayerSecretKey) {
+  if (config.slaVaultContractId) {
+    if (!config.relayerSecretKey) {
+      return {
+        status: 503,
+        body: {
+          error: "relayer_not_configured",
+          message:
+            "RELAYER_SECRET_KEY is required for server-side on-chain attestation submission; use /api/tx/submit-breach instead",
+        },
+      };
+    }
     const relayer = Keypair.fromSecret(config.relayerSecretKey);
     const { xdr } = await buildSubmitBreachTx({
       rpcUrl: config.sorobanRpcUrl,
@@ -196,6 +244,12 @@ export async function processAttestation(
       networkPassphrase: config.networkPassphrase,
       signedXdr: tx.toXDR(),
     });
+    if (submitted.status !== "SUCCESS") {
+      return {
+        status: 202,
+        body: { status: submitted.status, txHash: submitted.hash },
+      };
+    }
     txHash = submitted.hash;
   }
 
@@ -256,6 +310,7 @@ export function registerSlaRoutes(
     oracleRegistryContractId: config.oracleRegistryContractId,
     slaVaultContractId: config.slaVaultContractId,
     tokenContractId: config.tokenContractId,
+    tokenSymbol: config.tokenSymbol,
     enableDemoEndpoints: config.enableDemoEndpoints,
     indexer: indexer.getStatus(),
   }));
@@ -284,6 +339,7 @@ export function registerSlaRoutes(
       networkPassphrase: config.networkPassphrase,
       oracleRegistryContractId: config.oracleRegistryContractId,
       slaVaultContractId: config.slaVaultContractId,
+      tokenSymbol: config.tokenSymbol,
       enableDemoEndpoints: config.enableDemoEndpoints,
       indexer: indexer.getStatus(),
     };
@@ -301,6 +357,7 @@ export function registerSlaRoutes(
   }));
 
   app.post("/api/oracles", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
     if (!requireApiKey(config, request, reply)) return;
     const parsed = CreateOracleSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
@@ -319,9 +376,38 @@ export function registerSlaRoutes(
     return reply.code(201).send({ oracle });
   });
 
+  app.post("/api/oracles/:id/rotate-key", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
+    if (!requireApiKey(config, request, reply)) return;
+    const id = Number((request.params as { id: string }).id);
+    const oracle = store.getOracle(id);
+    if (!oracle) return reply.code(404).send({ error: "Oracle not found" });
+    const parsed = RotateOracleKeySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+
+    store.projectOracleKeyRotated({ id, pubkey: parsed.data.newPubkey });
+    indexer.recordLocalEvent("ora:key", { oracleId: id, newPubkey: parsed.data.newPubkey.toLowerCase() });
+    return { oracle: store.getOracle(id) };
+  });
+
+  app.post("/api/oracles/:id/status", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
+    if (!requireApiKey(config, request, reply)) return;
+    const id = Number((request.params as { id: string }).id);
+    const oracle = store.getOracle(id);
+    if (!oracle) return reply.code(404).send({ error: "Oracle not found" });
+    const parsed = SetOracleStatusSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+
+    store.projectOracleStatus({ id, active: parsed.data.active });
+    indexer.recordLocalEvent("ora:status", { oracleId: id, active: parsed.data.active });
+    return { oracle: store.getOracle(id) };
+  });
+
   app.get("/api/slas", async () => ({ slas: store.listSlas() }));
 
   app.post("/api/slas", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
     if (!requireApiKey(config, request, reply)) return;
     const parsed = CreateSlaSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
@@ -331,7 +417,8 @@ export function registerSlaRoutes(
     if (!oracle.active) return reply.code(400).send({ error: "Oracle is inactive" });
 
     const now = Math.floor(Date.now() / 1000);
-    const end = now + d.durationDays * 86_400;
+    const startTime = d.startTime ?? now;
+    const end = startTime + d.durationDays * 86_400;
     const res = store.db
       .prepare(
         `INSERT INTO slas
@@ -349,7 +436,7 @@ export function registerSlaRoutes(
         d.thresholdBps,
         d.rebateBpsPerUnit,
         d.collateralStroops,
-        now,
+        startTime,
         end,
         now,
       );
@@ -364,6 +451,7 @@ export function registerSlaRoutes(
   });
 
   app.post("/api/slas/:id/topup", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
     if (!requireApiKey(config, request, reply)) return;
     const id = Number((request.params as { id: string }).id);
     const parsed = TopUpSchema.safeParse(request.body);
@@ -434,6 +522,7 @@ export function registerSlaRoutes(
   });
 
   app.post("/api/slas/:id/release", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
     if (!requireApiKey(config, request, reply)) return;
     const id = Number((request.params as { id: string }).id);
     const sla = store.getSla(id);
@@ -456,6 +545,7 @@ export function registerSlaRoutes(
   });
 
   app.post("/api/slas/:id/cancel", async (request, reply) => {
+    if (!requireSandboxMode(config, reply)) return;
     if (!requireApiKey(config, request, reply)) return;
     const id = Number((request.params as { id: string }).id);
     const sla = store.getSla(id);
@@ -582,6 +672,38 @@ export function registerSlaRoutes(
       name: parsed.data.name,
       category: parsed.data.category,
       pubkeyHex: parsed.data.pubkey,
+    });
+  });
+
+  app.post("/api/tx/rotate-oracle-key", async (request, reply) => {
+    if (!config.oracleRegistryContractId) {
+      return reply.code(400).send({ error: "ORACLE_REGISTRY_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxRotateOracleKeySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildRotateOracleKeyTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.oracleRegistryContractId,
+      owner: parsed.data.owner,
+      oracleId: parsed.data.oracleId,
+      newPubkeyHex: parsed.data.newPubkey,
+    });
+  });
+
+  app.post("/api/tx/set-oracle-status", async (request, reply) => {
+    if (!config.oracleRegistryContractId) {
+      return reply.code(400).send({ error: "ORACLE_REGISTRY_CONTRACT_ID is not configured" });
+    }
+    const parsed = TxSetOracleStatusSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    return buildSetOracleStatusTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.oracleRegistryContractId,
+      caller: parsed.data.caller,
+      oracleId: parsed.data.oracleId,
+      active: parsed.data.active,
     });
   });
 

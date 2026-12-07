@@ -250,4 +250,175 @@ describe("SlaGuard API & Telemetry Oracle", () => {
     });
     expect(txNoContract.statusCode).toBe(400);
   });
+
+  it("blocks sandbox mutations and unsigned relayer attestations in live mode", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      slaVaultContractId: "CDFLSJKDOFD4UQDGU33TBFKOYXZAUUGIUEZFLEIP7B5XO6YG42S3FJNH",
+      enableDemoEndpoints: false,
+      seedDemo: false,
+    });
+    const { app, store, config } = srv;
+
+    const createSla = await app.inject({
+      method: "POST",
+      url: "/api/slas",
+      payload: {},
+    });
+    expect(createSla.statusCode).toBe(403);
+
+    const createOracle = await app.inject({
+      method: "POST",
+      url: "/api/oracles",
+      payload: {},
+    });
+    expect(createOracle.statusCode).toBe(403);
+
+    const kp = await generateOracleKeypair();
+    store.projectOracleRegistered({
+      id: 1,
+      name: "Live Oracle",
+      category: "CloudUptime",
+      pubkey: kp.publicKeyHex,
+    });
+    const now = Math.floor(Date.now() / 1000);
+    store.projectSlaCreated({
+      id: 1,
+      provider: Keypair.random().publicKey(),
+      client: Keypair.random().publicKey(),
+      oracleId: 1,
+      metricType: "CloudUptime",
+      thresholdBps: 9990,
+      collateral: "10000000",
+      rebateBpsPerUnit: 500,
+      startTime: now - 60,
+      endTime: now + 86_400,
+    });
+
+    const att = await signBreachAttestation(
+      {
+        domainId: config.domainId,
+        slaId: 1n,
+        breachUnits: 1,
+        observedValue: 9800n,
+        nonce: 1n,
+        attestedAt: BigInt(now),
+      },
+      kp.privateKeyHex,
+    );
+
+    const attestRes = await app.inject({
+      method: "POST",
+      url: "/api/slas/1/attest",
+      payload: {
+        breachUnits: 1,
+        observedValue: "9800",
+        nonce: 1,
+        attestedAt: now,
+        signature: att.signature,
+      },
+    });
+    expect(attestRes.statusCode).toBe(503);
+    expect(attestRes.json().error).toBe("relayer_not_configured");
+    expect(store.getSla(1)?.last_nonce).toBe(0);
+    expect(store.listRebates(10).length).toBe(0);
+  });
+
+  it("supports oracle key rotation and deactivation in sandbox mode", async () => {
+    srv = await buildServer({ dbPath: ":memory:", seedDemo: false });
+    const { app, config } = srv;
+
+    const kp1 = await generateOracleKeypair();
+    const kp2 = await generateOracleKeypair();
+    const oRes = await app.inject({
+      method: "POST",
+      url: "/api/oracles",
+      payload: { name: "Rotatable", category: "CloudUptime", pubkey: kp1.publicKeyHex },
+    });
+    expect(oRes.statusCode).toBe(201);
+    const oracleId = oRes.json().oracle.id as number;
+
+    const sRes = await app.inject({
+      method: "POST",
+      url: "/api/slas",
+      payload: {
+        title: "Rotation SLA",
+        provider: Keypair.random().publicKey(),
+        client: Keypair.random().publicKey(),
+        oracleId,
+        metricType: "CloudUptime",
+        thresholdLabel: ">= 99.9%",
+        thresholdBps: 9990,
+        rebateBpsPerUnit: 500,
+        collateralStroops: "10000000",
+        durationDays: 30,
+      },
+    });
+    expect(sRes.statusCode).toBe(201);
+    const slaId = sRes.json().sla.id as number;
+
+    const rotRes = await app.inject({
+      method: "POST",
+      url: `/api/oracles/${oracleId}/rotate-key`,
+      payload: { newPubkey: kp2.publicKeyHex },
+    });
+    expect(rotRes.statusCode).toBe(200);
+
+    const now = Math.floor(Date.now() / 1000);
+    const attNew = await signBreachAttestation(
+      {
+        domainId: config.domainId,
+        slaId,
+        breachUnits: 1,
+        observedValue: 9800n,
+        nonce: 1n,
+        attestedAt: BigInt(now),
+      },
+      kp2.privateKeyHex,
+    );
+    const okRes = await app.inject({
+      method: "POST",
+      url: `/api/slas/${slaId}/attest`,
+      payload: {
+        breachUnits: 1,
+        observedValue: "9800",
+        nonce: 1,
+        attestedAt: now,
+        signature: attNew.signature,
+      },
+    });
+    expect(okRes.statusCode).toBe(200);
+
+    const deactRes = await app.inject({
+      method: "POST",
+      url: `/api/oracles/${oracleId}/status`,
+      payload: { active: false },
+    });
+    expect(deactRes.statusCode).toBe(200);
+
+    const att2 = await signBreachAttestation(
+      {
+        domainId: config.domainId,
+        slaId,
+        breachUnits: 1,
+        observedValue: 9800n,
+        nonce: 2n,
+        attestedAt: BigInt(now),
+      },
+      kp2.privateKeyHex,
+    );
+    const blockedRes = await app.inject({
+      method: "POST",
+      url: `/api/slas/${slaId}/attest`,
+      payload: {
+        breachUnits: 1,
+        observedValue: "9800",
+        nonce: 2,
+        attestedAt: now,
+        signature: att2.signature,
+      },
+    });
+    expect(blockedRes.statusCode).toBe(400);
+    expect(blockedRes.json().error).toBe("oracle_inactive");
+  });
 });

@@ -43,13 +43,13 @@ describe("SorobanIndexer state projection and deduplication", () => {
     const pubkey = Buffer.alloc(32, 0x11);
     const rotatedPubkey = Buffer.alloc(32, 0x22);
 
-    // 1. oracle:reg:1
+    // 1. ora:new:1
     const regEv = decodeSorobanEvent({
       id: "ev-reg-1",
       txHash: "tx-reg-1",
       ledger: 500,
       contractId: "C_REG",
-      topic: [sym("oracle"), sym("reg"), u64(1n)],
+      topic: [sym("ora"), sym("new"), u64(1n)],
       value: scMap([
         ["name", nativeToScVal("ChainPulse", { type: "string" })],
         ["category", nativeToScVal("CloudUptime", { type: "string" })],
@@ -61,29 +61,29 @@ describe("SorobanIndexer state projection and deduplication", () => {
     expect(indexer.projectDecodedEvent(regEv)).toBe(false);
     expect(store.getOracle(1)?.pubkey).toBe(pubkey.toString("hex"));
 
-    // 2. oracle:key:1
+    // 2. ora:key:1
     const keyEv = decodeSorobanEvent({
       id: "ev-key-1",
       ledger: 501,
       contractId: "C_REG",
-      topic: [sym("oracle"), sym("key"), u64(1n)],
+      topic: [sym("ora"), sym("key"), u64(1n)],
       value: scMap([["new_pubkey", xdr.ScVal.scvBytes(rotatedPubkey)]]),
     });
     expect(indexer.projectDecodedEvent(keyEv)).toBe(true);
     expect(store.getOracle(1)?.pubkey).toBe(rotatedPubkey.toString("hex"));
 
-    // 3. oracle:stat:1
+    // 3. ora:status:1
     const statEv = decodeSorobanEvent({
       id: "ev-stat-1",
       ledger: 502,
       contractId: "C_REG",
-      topic: [sym("oracle"), sym("stat"), u64(1n)],
+      topic: [sym("ora"), sym("status"), u64(1n)],
       value: scMap([["active", nativeToScVal(false, { type: "bool" })]]),
     });
     expect(indexer.projectDecodedEvent(statEv)).toBe(true);
     expect(store.getOracle(1)?.active).toBe(0);
 
-    // 4. sla:new:1
+    // 4. sla:new:1 (with ColdChainTemp + threshold_bps=800)
     const newSlaEv = decodeSorobanEvent({
       id: "ev-sla-1",
       ledger: 503,
@@ -93,6 +93,8 @@ describe("SorobanIndexer state projection and deduplication", () => {
         ["provider", nativeToScVal(provider, { type: "address" })],
         ["client", nativeToScVal(client, { type: "address" })],
         ["oracle_id", nativeToScVal(1n, { type: "u64" })],
+        ["metric_type", nativeToScVal(["ColdChainTemp"])],
+        ["threshold_bps", nativeToScVal(800, { type: "u32" })],
         ["collateral", nativeToScVal(10_000_000n, { type: "i128" })],
         ["rebate_bps_per_unit", nativeToScVal(500, { type: "u32" })],
         ["start_time", nativeToScVal(1_700_000_000n, { type: "u64" })],
@@ -101,6 +103,8 @@ describe("SorobanIndexer state projection and deduplication", () => {
     });
     expect(indexer.projectDecodedEvent(newSlaEv)).toBe(true);
     expect(store.getSla(1)?.collateral).toBe("10000000");
+    expect(store.getSla(1)?.metric_type).toBe("ColdChainTemp");
+    expect(store.getSla(1)?.threshold_bps).toBe(800);
 
     // 5. sla:topup:1
     const topupEv = decodeSorobanEvent({
@@ -145,5 +149,32 @@ describe("SorobanIndexer state projection and deduplication", () => {
     });
     expect(indexer.projectDecodedEvent(relEv)).toBe(true);
     expect(store.getSla(1)?.status).toBe("Settled");
+
+    // 8. sla:cancel:2
+    const newSla2Ev = decodeSorobanEvent({
+      id: "ev-sla-2",
+      ledger: 507,
+      contractId: "C_VAULT",
+      topic: [sym("sla"), sym("new"), u64(2n)],
+      value: scMap([
+        ["provider", nativeToScVal(provider, { type: "address" })],
+        ["client", nativeToScVal(client, { type: "address" })],
+        ["oracle_id", nativeToScVal(1n, { type: "u64" })],
+        ["collateral", nativeToScVal(5_000_000n, { type: "i128" })],
+        ["rebate_bps_per_unit", nativeToScVal(200, { type: "u32" })],
+        ["start_time", nativeToScVal(1_700_100_000n, { type: "u64" })],
+        ["end_time", nativeToScVal(1_700_200_000n, { type: "u64" })],
+      ]),
+    });
+    expect(indexer.projectDecodedEvent(newSla2Ev)).toBe(true);
+    const cancelEv = decodeSorobanEvent({
+      id: "ev-cancel-2",
+      ledger: 508,
+      contractId: "C_VAULT",
+      topic: [sym("sla"), sym("cancel"), u64(2n)],
+      value: scMap([["refunded_amount", nativeToScVal(5_000_000n, { type: "i128" })]]),
+    });
+    expect(indexer.projectDecodedEvent(cancelEv)).toBe(true);
+    expect(store.getSla(2)?.status).toBe("Cancelled");
   });
 });

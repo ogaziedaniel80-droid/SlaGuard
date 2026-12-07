@@ -72,6 +72,19 @@ export interface ChainEventRow {
   created_at: number;
 }
 
+export function formatThresholdLabel(
+  metricType: SlaRow["metric_type"],
+  thresholdBps: number,
+): string {
+  if (metricType === "ColdChainTemp") {
+    return `<= ${(thresholdBps / 100).toFixed(1)}°C continuous`;
+  }
+  if (metricType === "FreightDelivery") {
+    return `<= ${(thresholdBps / 100).toFixed(1)}h delivery`;
+  }
+  return `>= ${(thresholdBps / 100).toFixed(2)}% uptime`;
+}
+
 export class SlaStore {
   public readonly db: DatabaseSync;
 
@@ -313,18 +326,21 @@ export class SlaStore {
     name: string;
     category: string;
     pubkey: string;
+    active?: boolean;
   }): void {
     const now = Math.floor(Date.now() / 1000);
+    const activeVal = input.active === false ? 0 : 1;
     this.db
       .prepare(
         `INSERT INTO oracles (id, name, category, pubkey, privkey_demo, active, created_at)
-         VALUES (?, ?, ?, ?, '', 1, ?)
+         VALUES (?, ?, ?, ?, '', ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            category = excluded.category,
-           pubkey = excluded.pubkey`,
+           pubkey = excluded.pubkey,
+           active = excluded.active`,
       )
-      .run(input.id, input.name, input.category, input.pubkey.toLowerCase(), now);
+      .run(input.id, input.name, input.category, input.pubkey.toLowerCase(), activeVal, now);
   }
 
   projectOracleKeyRotated(input: { id: number; pubkey: string }): void {
@@ -344,24 +360,49 @@ export class SlaStore {
     provider: string;
     client: string;
     oracleId: number;
+    metricType?: SlaRow["metric_type"];
+    thresholdBps?: number;
+    thresholdLabel?: string;
     collateral: string;
+    rebated?: string;
+    lastNonce?: number;
     rebateBpsPerUnit: number;
     startTime: number;
     endTime: number;
+    status?: SlaRow["status"];
   }): void {
     const now = Math.floor(Date.now() / 1000);
     const oracle = this.getOracle(input.oracleId);
     const oraclePubkey = oracle?.pubkey ?? "";
     const metricType =
-      oracle?.category === "ColdChainTemp" || oracle?.category === "FreightDelivery"
+      input.metricType ??
+      (oracle?.category === "ColdChainTemp" || oracle?.category === "FreightDelivery"
         ? oracle.category
-        : "CloudUptime";
+        : "CloudUptime");
+    const thresholdBps = input.thresholdBps ?? 9990;
+    const thresholdLabel =
+      input.thresholdLabel ??
+      (input.thresholdBps !== undefined
+        ? formatThresholdLabel(metricType, thresholdBps)
+        : "On-chain threshold");
+    const rebated = input.rebated ?? "0";
+    const lastNonce = input.lastNonce ?? 0;
+    const status = input.status ?? "Active";
+
     this.db
       .prepare(
         `INSERT INTO slas
          (id, title, provider, client, oracle_id, oracle_pubkey, metric_type, threshold_label, threshold_bps, rebate_bps_per_unit, collateral, rebated, last_nonce, start_time, end_time, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', 0, ?, ?, 'Active', ?)
-         ON CONFLICT(id) DO NOTHING`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           oracle_pubkey = excluded.oracle_pubkey,
+           metric_type = excluded.metric_type,
+           threshold_label = excluded.threshold_label,
+           threshold_bps = excluded.threshold_bps,
+           collateral = excluded.collateral,
+           rebated = excluded.rebated,
+           last_nonce = excluded.last_nonce,
+           status = excluded.status`,
       )
       .run(
         input.id,
@@ -371,12 +412,15 @@ export class SlaStore {
         input.oracleId,
         oraclePubkey,
         metricType,
-        "On-chain threshold",
-        9990,
+        thresholdLabel,
+        thresholdBps,
         input.rebateBpsPerUnit,
         input.collateral,
+        rebated,
+        lastNonce,
         input.startTime,
         input.endTime,
+        status,
         now,
       );
   }

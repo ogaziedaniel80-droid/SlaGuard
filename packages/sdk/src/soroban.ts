@@ -10,10 +10,12 @@ import {
 } from "@stellar/stellar-sdk";
 import { hexToBytes } from "./attestation.js";
 import type {
+  MetricTypeName,
   OnChainConfig,
   OnChainOracle,
   OnChainSla,
   SignedBreachAttestation,
+  SlaStatusName,
 } from "./types.js";
 
 const READ_SOURCE_ACCOUNT = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -349,6 +351,46 @@ export function fetchOnChainConfig(params: {
     networkPassphrase: params.networkPassphrase,
     contractId: params.vaultContractId,
     method: "get_config",
+  });
+}
+
+export function normalizeMetricType(raw: unknown): MetricTypeName {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (val === 1 || val === "1" || val === "FreightDelivery") return "FreightDelivery";
+  if (val === 2 || val === "2" || val === "ColdChainTemp") return "ColdChainTemp";
+  return "CloudUptime";
+}
+
+export function normalizeSlaStatus(raw: unknown): SlaStatusName {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (val === 1 || val === "1" || val === "Settled") return "Settled";
+  if (val === 2 || val === "2" || val === "Cancelled") return "Cancelled";
+  return "Active";
+}
+
+export function fetchOnChainOracleCount(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  registryContractId: string;
+}): Promise<bigint> {
+  return simulateContractRead<bigint>({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.registryContractId,
+    method: "oracle_count",
+  });
+}
+
+export function fetchOnChainSlaCount(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+}): Promise<bigint> {
+  return simulateContractRead<bigint>({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    method: "sla_count",
   });
 }
 

@@ -1,3 +1,11 @@
+import {
+  fetchOnChainOracle,
+  fetchOnChainOracleCount,
+  fetchOnChainSla,
+  fetchOnChainSlaCount,
+  normalizeMetricType,
+  normalizeSlaStatus,
+} from "@slaguard/sdk/soroban";
 import { scValToNative, xdr } from "@stellar/stellar-sdk";
 import type { AppConfig } from "./config.js";
 import type { SlaStore } from "./db.js";
@@ -78,10 +86,17 @@ export class SorobanIndexer {
     private readonly config: AppConfig,
   ) {}
 
+  private get hasOnChainContract(): boolean {
+    return Boolean(this.config.slaVaultContractId || this.config.oracleRegistryContractId);
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
-    if (!this.config.slaVaultContractId) return;
+    if (!this.hasOnChainContract) return;
+    if (this.store.getIndexerCursor("backfilled") !== "1") {
+      void this.backfillFromChain();
+    }
     this.timer = setInterval(() => {
       void this.pollOnce();
     }, this.config.indexerPollMs);
@@ -99,7 +114,7 @@ export class SorobanIndexer {
   getStatus(): IndexerStatus {
     const cursor = Number(this.store.getIndexerCursor("last_ledger") ?? "0");
     return {
-      mode: this.config.slaVaultContractId ? "soroban-rpc" : "sandbox",
+      mode: this.hasOnChainContract ? "soroban-rpc" : "sandbox",
       running: this.running,
       lastLedger: cursor,
       slaVaultContractId:
@@ -147,7 +162,7 @@ export class SorobanIndexer {
     const topicId = Number(parts[2] ?? 0);
 
     switch (prefix) {
-      case "oracle:reg":
+      case "ora:new":
         if (topicId > 0) {
           this.store.projectOracleRegistered({
             id: topicId,
@@ -157,7 +172,7 @@ export class SorobanIndexer {
           });
         }
         break;
-      case "oracle:key":
+      case "ora:key":
         if (topicId > 0) {
           this.store.projectOracleKeyRotated({
             id: topicId,
@@ -165,7 +180,7 @@ export class SorobanIndexer {
           });
         }
         break;
-      case "oracle:stat":
+      case "ora:status":
         if (topicId > 0) {
           this.store.projectOracleStatus({
             id: topicId,
@@ -180,6 +195,10 @@ export class SorobanIndexer {
             provider: String(p.provider ?? ""),
             client: String(p.client ?? ""),
             oracleId: Number(p.oracle_id ?? 1),
+            metricType:
+              p.metric_type !== undefined ? normalizeMetricType(p.metric_type) : undefined,
+            thresholdBps:
+              p.threshold_bps !== undefined ? Number(p.threshold_bps) : undefined,
             collateral: String(p.collateral ?? "0"),
             rebateBpsPerUnit: Number(p.rebate_bps_per_unit ?? 0),
             startTime: Number(p.start_time ?? 0),
@@ -227,6 +246,85 @@ export class SorobanIndexer {
     return true;
   }
 
+  async hydrateSlaFromChain(slaId: number): Promise<void> {
+    if (!this.config.slaVaultContractId) return;
+    try {
+      const onChain = await fetchOnChainSla({
+        rpcUrl: this.config.sorobanRpcUrl,
+        networkPassphrase: this.config.networkPassphrase,
+        vaultContractId: this.config.slaVaultContractId,
+        slaId,
+      });
+      this.store.projectSlaCreated({
+        id: Number(onChain.id),
+        provider: String(onChain.provider),
+        client: String(onChain.client),
+        oracleId: Number(onChain.oracle_id),
+        metricType: normalizeMetricType(onChain.metric_type),
+        thresholdBps: Number(onChain.threshold_bps),
+        collateral: String(onChain.collateral),
+        rebated: String(onChain.rebated),
+        lastNonce: Number(onChain.last_nonce),
+        rebateBpsPerUnit: Number(onChain.rebate_bps_per_unit),
+        startTime: Number(onChain.start_time),
+        endTime: Number(onChain.end_time),
+        status: normalizeSlaStatus(onChain.status),
+      });
+    } catch {
+      // Ignore transient RPC hydration errors
+    }
+  }
+
+  async backfillFromChain(): Promise<void> {
+    if (!this.hasOnChainContract) return;
+    try {
+      if (this.config.oracleRegistryContractId) {
+        const count = Number(
+          await fetchOnChainOracleCount({
+            rpcUrl: this.config.sorobanRpcUrl,
+            networkPassphrase: this.config.networkPassphrase,
+            registryContractId: this.config.oracleRegistryContractId,
+          }),
+        );
+        for (let id = 1; id <= count; id++) {
+          try {
+            const o = await fetchOnChainOracle({
+              rpcUrl: this.config.sorobanRpcUrl,
+              networkPassphrase: this.config.networkPassphrase,
+              registryContractId: this.config.oracleRegistryContractId,
+              oracleId: id,
+            });
+            this.store.projectOracleRegistered({
+              id: Number(o.id),
+              name: String(o.name),
+              category: String(o.category),
+              pubkey: Buffer.from(o.pubkey).toString("hex"),
+              active: Boolean(o.active),
+            });
+          } catch {
+            // Skip missing/unreadable oracle
+          }
+        }
+      }
+
+      if (this.config.slaVaultContractId) {
+        const count = Number(
+          await fetchOnChainSlaCount({
+            rpcUrl: this.config.sorobanRpcUrl,
+            networkPassphrase: this.config.networkPassphrase,
+            vaultContractId: this.config.slaVaultContractId,
+          }),
+        );
+        for (let id = 1; id <= count; id++) {
+          await this.hydrateSlaFromChain(id);
+        }
+      }
+      this.store.setIndexerCursor("backfilled", "1");
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   private async fetchLatestLedger(): Promise<number> {
     const res = await fetch(this.config.sorobanRpcUrl, {
       method: "POST",
@@ -271,6 +369,9 @@ export class SorobanIndexer {
       let cursor: string | undefined;
       let totalInserted = 0;
       let latestLedger = lastLedger;
+      let maxEventLedger = lastLedger;
+      let drained = false;
+      const slaIdsToHydrate = new Set<number>();
 
       for (let page = 0; page < 10; page++) {
         const res = await fetch(this.config.sorobanRpcUrl, {
@@ -300,9 +401,20 @@ export class SorobanIndexer {
 
         const events = json.result?.events ?? [];
         for (const rawEv of events) {
+          if (rawEv.ledger > maxEventLedger) {
+            maxEventLedger = rawEv.ledger;
+          }
           const decoded = decodeSorobanEvent(rawEv);
           if (this.projectDecodedEvent(decoded)) {
             totalInserted++;
+            const parts = decoded.topics;
+            if (parts.slice(0, 2).join(":") === "sla:new") {
+              const p = (decoded.payload ?? {}) as Record<string, unknown>;
+              if (p.metric_type === undefined || p.threshold_bps === undefined) {
+                const slaId = Number(parts[2] ?? 0);
+                if (slaId > 0) slaIdsToHydrate.add(slaId);
+              }
+            }
           }
         }
         if (json.result?.latestLedger && json.result.latestLedger > latestLedger) {
@@ -311,13 +423,19 @@ export class SorobanIndexer {
 
         const nextCursor = json.result?.cursor;
         if (!nextCursor || events.length < 100) {
+          drained = true;
           break;
         }
         cursor = nextCursor;
       }
 
-      if (latestLedger > lastLedger) {
-        this.store.setIndexerCursor("last_ledger", String(latestLedger));
+      for (const slaId of slaIdsToHydrate) {
+        await this.hydrateSlaFromChain(slaId);
+      }
+
+      const nextLedgerCursor = drained ? latestLedger : maxEventLedger;
+      if (nextLedgerCursor > lastLedger) {
+        this.store.setIndexerCursor("last_ledger", String(nextLedgerCursor));
       }
       this.lastError = null;
       return totalInserted;

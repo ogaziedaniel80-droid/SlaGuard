@@ -1,7 +1,6 @@
-import { formatUsdc } from "@slaguard/sdk";
 import { AlertTriangle, CheckCircle2, Radio, Send, ShieldCheck } from "lucide-react";
-import { useState } from "react";
-import { api, type SlaAgreement } from "../lib/api.ts";
+import { useEffect, useState } from "react";
+import { api, formatAsset, type SlaAgreement } from "../lib/api.ts";
 import { signWithFreighter, type ConnectedWallet } from "../lib/wallet.ts";
 
 interface TelemetrySimulatorProps {
@@ -10,6 +9,7 @@ interface TelemetrySimulatorProps {
   isOnChainMode: boolean;
   enableDemoEndpoints: boolean;
   networkPassphrase: string;
+  tokenSymbol: string;
   onBreachSettled: () => Promise<void>;
 }
 
@@ -21,6 +21,7 @@ export function TelemetrySimulator({
   isOnChainMode,
   enableDemoEndpoints,
   networkPassphrase,
+  tokenSymbol,
   onBreachSettled,
 }: TelemetrySimulatorProps) {
   const activeSlas = slas.filter((s) => s.status === "Active");
@@ -33,6 +34,18 @@ export function TelemetrySimulator({
   const [signature, setSignature] = useState("");
   const [busy, setBusy] = useState(false);
   const [trace, setTrace] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!enableDemoEndpoints && mode === "simulate") {
+      setMode("attest");
+    }
+  }, [enableDemoEndpoints, mode]);
+
+  useEffect(() => {
+    if (activeSlas.length > 0 && !activeSlas.some((s) => s.id === slaId)) {
+      setSlaId(activeSlas[0].id);
+    }
+  }, [activeSlas, slaId]);
 
   const selected = slas.find((s) => s.id === slaId) ?? activeSlas[0] ?? slas[0];
 
@@ -47,7 +60,7 @@ export function TelemetrySimulator({
           observedValue,
         );
         setTrace((prev) => [
-          `[SLA #${selected.id}] Signed 80B Ed25519 Attestation (nonce=${res.rebate.nonce}, observed=${observedValue}, breachUnits=${breachUnits}) -> Disbursed ${formatUsdc(res.rebate.payout)} to client (fee ${formatUsdc(res.rebate.fee)}) | sig=${res.rebate.signature.slice(0, 18)}...`,
+          `[SLA #${selected.id}] Signed 80B Ed25519 Attestation (nonce=${res.rebate.nonce}, observed=${observedValue}, breachUnits=${breachUnits}) -> Disbursed ${formatAsset(res.rebate.payout, tokenSymbol)} to client (fee ${formatAsset(res.rebate.fee, tokenSymbol)}) | sig=${res.rebate.signature.slice(0, 18)}...`,
           ...prev,
         ]);
       } else if (mode === "ingest") {
@@ -63,12 +76,15 @@ export function TelemetrySimulator({
           ]);
         } else if (res.rebate) {
           setTrace((prev) => [
-            `[SLA #${selected.id}] Breach detected (observed=${observedValue}) -> Auto-signed & disbursed ${formatUsdc(res.rebate!.payout)} (tx=${res.rebate!.tx_hash.slice(0, 12)}...)`,
+            `[SLA #${selected.id}] Breach detected (observed=${observedValue}) -> Auto-signed & disbursed ${formatAsset(res.rebate!.payout, tokenSymbol)} (tx=${res.rebate!.tx_hash.slice(0, 12)}...)`,
             ...prev,
           ]);
         }
       } else {
-        if (isOnChainMode && wallet?.source === "freighter") {
+        if (isOnChainMode) {
+          if (!wallet || wallet.source !== "freighter") {
+            throw new Error("Connect Freighter wallet to submit breach attestation on-chain");
+          }
           const { xdr } = await api.buildSubmitBreachTx({
             submitter: wallet.address,
             slaId: selected.id,
@@ -93,7 +109,7 @@ export function TelemetrySimulator({
             signature,
           });
           setTrace((prev) => [
-            `[SLA #${selected.id}] Verified external Ed25519 attestation (nonce=${res.rebate.nonce}) -> Disbursed ${formatUsdc(res.rebate.payout)}`,
+            `[SLA #${selected.id}] Verified external Ed25519 attestation (nonce=${res.rebate.nonce}) -> Disbursed ${formatAsset(res.rebate.payout, tokenSymbol)}`,
             ...prev,
           ]);
         }

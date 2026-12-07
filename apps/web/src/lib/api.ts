@@ -1,3 +1,5 @@
+import { STROOPS_PER_USDC } from "@slaguard/sdk";
+
 export interface Oracle {
   id: number;
   name: string;
@@ -59,6 +61,7 @@ export interface DashboardStats {
   networkPassphrase: string;
   oracleRegistryContractId: string;
   slaVaultContractId: string;
+  tokenSymbol?: string;
   enableDemoEndpoints: boolean;
   indexer: {
     mode: "soroban-rpc" | "sandbox";
@@ -68,11 +71,48 @@ export interface DashboardStats {
   };
 }
 
+const API_KEY_STORAGE = "slaguard_api_key";
+
+export function getApiKey(): string {
+  try {
+    const stored = window.localStorage.getItem(API_KEY_STORAGE);
+    if (stored) return stored;
+  } catch {
+    // Ignore storage errors
+  }
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env;
+  return env?.VITE_API_KEY ?? "";
+}
+
+export function setApiKey(key: string): void {
+  try {
+    if (key) {
+      window.localStorage.setItem(API_KEY_STORAGE, key);
+    } else {
+      window.localStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function formatAsset(
+  stroops: string | number | bigint,
+  symbol = "USDC",
+  decimals = 2,
+): string {
+  const n = Number(stroops) / Number(STROOPS_PER_USDC);
+  if (symbol === "USDC") return `$${n.toFixed(decimals)}`;
+  return `${n.toFixed(decimals)} ${symbol}`;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const apiKey = getApiKey();
   const res = await fetch(url, {
     ...init,
     headers: {
       "content-type": "application/json",
+      ...(apiKey ? { "x-api-key": apiKey } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -91,6 +131,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  rotateOracleKey: (id: number, newPubkey: string) =>
+    requestJson<{ oracle: Oracle }>(`/api/oracles/${id}/rotate-key`, {
+      method: "POST",
+      body: JSON.stringify({ newPubkey }),
+    }),
+  setOracleStatus: (id: number, active: boolean) =>
+    requestJson<{ oracle: Oracle }>(`/api/oracles/${id}/status`, {
+      method: "POST",
+      body: JSON.stringify({ active }),
+    }),
   getSlas: () => requestJson<{ slas: SlaAgreement[] }>("/api/slas"),
   createSla: (payload: {
     title: string;
@@ -102,6 +152,7 @@ export const api = {
     thresholdBps: number;
     rebateBpsPerUnit: number;
     collateralStroops: string;
+    startTime?: number;
     durationDays: number;
   }) =>
     requestJson<{ sla: SlaAgreement }>("/api/slas", {
@@ -167,6 +218,7 @@ export const api = {
     thresholdBps: number;
     rebateBpsPerUnit: number;
     collateralStroops: string;
+    startTime?: number;
     durationDays: number;
   }) =>
     requestJson<{ xdr: string }>("/api/tx/create-sla", {
@@ -195,6 +247,24 @@ export const api = {
     pubkey: string;
   }) =>
     requestJson<{ xdr: string }>("/api/tx/register-oracle", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildRotateOracleKeyTx: (payload: {
+    owner: string;
+    oracleId: number;
+    newPubkey: string;
+  }) =>
+    requestJson<{ xdr: string }>("/api/tx/rotate-oracle-key", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildSetOracleStatusTx: (payload: {
+    caller: string;
+    oracleId: number;
+    active: boolean;
+  }) =>
+    requestJson<{ xdr: string }>("/api/tx/set-oracle-status", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

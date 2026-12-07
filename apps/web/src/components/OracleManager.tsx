@@ -23,6 +23,8 @@ export function OracleManager({
   const [category, setCategory] = useState("CloudUptime");
   const [pubkey, setPubkey] = useState("");
   const [generatedPrivkey, setGeneratedPrivkey] = useState<string | null>(null);
+  const [rotatingId, setRotatingId] = useState<number | null>(null);
+  const [rotatePubkey, setRotatePubkey] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -31,6 +33,73 @@ export function OracleManager({
     const kp = await generateOracleKeypair();
     setPubkey(kp.publicKeyHex);
     setGeneratedPrivkey(kp.privateKeyHex);
+  };
+
+  const handleGenerateRotate = async () => {
+    const kp = await generateOracleKeypair();
+    setRotatePubkey(kp.publicKeyHex);
+    setGeneratedPrivkey(kp.privateKeyHex);
+  };
+
+  const handleRotateKey = async (oracleId: number) => {
+    setBusy(true);
+    setMsg(null);
+    setErrMsg(null);
+    try {
+      if (isOnChainMode) {
+        if (!wallet || wallet.source !== "freighter") {
+          throw new Error("Connect Freighter wallet to rotate oracle key on-chain");
+        }
+        const { xdr } = await api.buildRotateOracleKeyTx({
+          owner: wallet.address,
+          oracleId,
+          newPubkey: rotatePubkey,
+        });
+        const signedXdr = await signWithFreighter(xdr, networkPassphrase, wallet.address);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setMsg(`Oracle #${oracleId} key rotated on-chain! Tx: ${submitted.hash}`);
+      } else {
+        await api.rotateOracleKey(oracleId, rotatePubkey);
+        setMsg(`Oracle #${oracleId} key rotated in sandbox.`);
+      }
+      setRotatingId(null);
+      setRotatePubkey("");
+      await onChanged();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to rotate oracle key");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleStatus = async (oracle: Oracle) => {
+    setBusy(true);
+    setMsg(null);
+    setErrMsg(null);
+    const nextActive = !oracle.active;
+    try {
+      if (isOnChainMode) {
+        if (!wallet || wallet.source !== "freighter") {
+          throw new Error("Connect Freighter wallet to update oracle status on-chain");
+        }
+        const { xdr } = await api.buildSetOracleStatusTx({
+          caller: wallet.address,
+          oracleId: oracle.id,
+          active: nextActive,
+        });
+        const signedXdr = await signWithFreighter(xdr, networkPassphrase, wallet.address);
+        const submitted = await api.submitSignedTx(signedXdr);
+        setMsg(`Oracle #${oracle.id} status updated on-chain! Tx: ${submitted.hash}`);
+      } else {
+        await api.setOracleStatus(oracle.id, nextActive);
+        setMsg(`Oracle #${oracle.id} ${nextActive ? "activated" : "deactivated"} in sandbox.`);
+      }
+      await onChanged();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to update oracle status");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -153,23 +222,69 @@ export function OracleManager({
         <div className="divide-y divide-slate-800/80">
           {oracles.map((o) => (
             <div key={o.id} className="px-5 py-4 text-xs">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-white">
                   #{o.id} {o.name}
                 </span>
-                <span
-                  className={`rounded-full px-2 py-0.5 ${
-                    o.active
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : "bg-slate-800 text-slate-400"
-                  }`}
-                >
-                  {o.active ? "Active" : "Inactive"} · {o.category}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`rounded-full px-2 py-0.5 ${
+                      o.active
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : "bg-slate-800 text-slate-400"
+                    }`}
+                  >
+                    {o.active ? "Active" : "Inactive"} · {o.category}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setRotatingId(rotatingId === o.id ? null : o.id);
+                      setRotatePubkey("");
+                    }}
+                    className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700"
+                  >
+                    Rotate Key
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleToggleStatus(o)}
+                    className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700"
+                  >
+                    {o.active ? "Deactivate" : "Activate"}
+                  </button>
+                </div>
               </div>
               <div className="mt-1.5 font-mono text-[11px] text-slate-400 break-all">
                 pubkey: {o.pubkey}
               </div>
+              {rotatingId === o.id && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                  <input
+                    value={rotatePubkey}
+                    onChange={(e) => setRotatePubkey(e.target.value)}
+                    placeholder="New 32-byte hex pubkey"
+                    className="min-w-48 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleGenerateRotate}
+                    className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300 hover:bg-amber-500/20"
+                  >
+                    Generate
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || rotatePubkey.length !== 64}
+                    onClick={() => void handleRotateKey(o.id)}
+                    className="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
+                  >
+                    Save Key
+                  </button>
+                </div>
+              )}
             </div>
           ))}
         </div>

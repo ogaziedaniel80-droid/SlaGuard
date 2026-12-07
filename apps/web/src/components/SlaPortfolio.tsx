@@ -1,4 +1,4 @@
-import { formatUsdc, STROOPS_PER_USDC } from "@slaguard/sdk";
+import { STROOPS_PER_USDC } from "@slaguard/sdk";
 import {
   CheckCircle2,
   Cloud,
@@ -9,13 +9,14 @@ import {
   XCircle,
 } from "lucide-react";
 import { useState } from "react";
-import { api, type DashboardStats, type SlaAgreement } from "../lib/api.ts";
+import { api, formatAsset, type DashboardStats, type SlaAgreement } from "../lib/api.ts";
 import { signWithFreighter, type ConnectedWallet } from "../lib/wallet.ts";
 
 interface SlaPortfolioProps {
   stats: DashboardStats | null;
   slas: SlaAgreement[];
   wallet: ConnectedWallet | null;
+  tokenSymbol: string;
   onChanged: () => Promise<void>;
   onGoSimulator: () => void;
 }
@@ -24,6 +25,7 @@ export function SlaPortfolio({
   stats,
   slas,
   wallet,
+  tokenSymbol,
   onChanged,
   onGoSimulator,
 }: SlaPortfolioProps) {
@@ -119,19 +121,19 @@ export function SlaPortfolio({
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
           <div className="text-xs text-slate-400">Total Collateral Posted</div>
           <div className="mt-1 text-2xl font-semibold text-white">
-            {stats ? formatUsdc(stats.totalCollateralStroops) : "$0.00"}
+            {stats ? formatAsset(stats.totalCollateralStroops, tokenSymbol) : formatAsset(0, tokenSymbol)}
           </div>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
           <div className="text-xs text-slate-400">Automated Rebates Paid</div>
           <div className="mt-1 text-2xl font-semibold text-amber-400">
-            {stats ? formatUsdc(stats.totalRebatedStroops) : "$0.00"}
+            {stats ? formatAsset(stats.totalRebatedStroops, tokenSymbol) : formatAsset(0, tokenSymbol)}
           </div>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
           <div className="text-xs text-slate-400">Remaining Protected Collateral</div>
           <div className="mt-1 text-2xl font-semibold text-emerald-400">
-            {stats ? formatUsdc(stats.remainingCollateralStroops) : "$0.00"}
+            {stats ? formatAsset(stats.remainingCollateralStroops, tokenSymbol) : formatAsset(0, tokenSymbol)}
           </div>
         </div>
       </div>
@@ -204,7 +206,7 @@ export function SlaPortfolio({
                         className="inline-flex items-center gap-1 border-l border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
                       >
                         <RefreshCw className="h-3 w-3" />
-                        Top Up USDC
+                        Top Up {tokenSymbol}
                       </button>
                     </div>
 
@@ -259,13 +261,13 @@ export function SlaPortfolio({
                 <div>
                   <div className="text-slate-400">Posted Collateral</div>
                   <div className="mt-0.5 font-semibold text-white">
-                    {formatUsdc(s.collateral)}
+                    {formatAsset(s.collateral, tokenSymbol)}
                   </div>
                 </div>
                 <div>
                   <div className="text-slate-400">Rebated to Client</div>
                   <div className="mt-0.5 font-semibold text-amber-400">
-                    {formatUsdc(s.rebated)} ({pct}%)
+                    {formatAsset(s.rebated, tokenSymbol)} ({pct}%)
                   </div>
                 </div>
               </div>

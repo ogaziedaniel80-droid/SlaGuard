@@ -1,13 +1,13 @@
-import { formatUsdc } from "@slaguard/sdk";
 import { ShieldCheck } from "lucide-react";
-import type { ChainEvent, Rebate } from "../lib/api.ts";
+import { formatAsset, type ChainEvent, type Rebate } from "../lib/api.ts";
 
 interface RebateExplorerProps {
   rebates: Rebate[];
   events: ChainEvent[];
+  tokenSymbol: string;
 }
 
-export function RebateExplorer({ rebates, events }: RebateExplorerProps) {
+export function RebateExplorer({ rebates, events, tokenSymbol }: RebateExplorerProps) {
   return (
     <div className="grid gap-6 lg:grid-cols-2">
       <div className="rounded-xl border border-slate-800 bg-slate-900/60">
@@ -26,7 +26,7 @@ export function RebateExplorer({ rebates, events }: RebateExplorerProps) {
                     SLA #{r.sla_id} · Nonce #{r.nonce} ({r.breach_units} breach unit(s))
                   </span>
                   <span className="font-semibold text-white">
-                    {formatUsdc(r.payout)}
+                    {formatAsset(r.payout, tokenSymbol)}
                   </span>
                 </div>
                 <div className="mt-1 font-mono text-[11px] text-slate-400">

@@ -67,6 +67,7 @@ export default function App() {
 
   const isOnChainMode = stats?.indexer.mode === "soroban-rpc";
   const enableDemoEndpoints = stats?.enableDemoEndpoints ?? true;
+  const tokenSymbol = stats?.tokenSymbol ?? "USDC";
   const networkPassphrase =
     stats?.networkPassphrase ?? "Test SDF Network ; September 2015";
   const networkMismatch =
@@ -181,6 +182,7 @@ export default function App() {
             stats={stats}
             slas={slas}
             wallet={wallet}
+            tokenSymbol={tokenSymbol}
             onChanged={refreshAll}
             onGoSimulator={() => setTab("simulator")}
           />
@@ -192,6 +194,7 @@ export default function App() {
             wallet={wallet}
             isOnChainMode={isOnChainMode}
             networkPassphrase={networkPassphrase}
+            tokenSymbol={tokenSymbol}
             onCreated={async () => {
               await refreshAll();
               setTab("portfolio");
@@ -216,12 +219,13 @@ export default function App() {
             isOnChainMode={isOnChainMode}
             enableDemoEndpoints={enableDemoEndpoints}
             networkPassphrase={networkPassphrase}
+            tokenSymbol={tokenSymbol}
             onBreachSettled={refreshAll}
           />
         )}
 
         {tab === "explorer" && (
-          <RebateExplorer rebates={rebates} events={events} />
+          <RebateExplorer rebates={rebates} events={events} tokenSymbol={tokenSymbol} />
         )}
       </main>
     </div>

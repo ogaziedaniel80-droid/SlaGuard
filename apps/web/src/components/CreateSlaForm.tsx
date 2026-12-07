@@ -1,6 +1,6 @@
 import { STROOPS_PER_USDC } from "@slaguard/sdk";
 import { PlusCircle } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type Oracle } from "../lib/api.ts";
 import {
   DEMO_CLIENT_ADDRESS,
@@ -13,6 +13,7 @@ interface CreateSlaFormProps {
   wallet: ConnectedWallet | null;
   isOnChainMode: boolean;
   networkPassphrase: string;
+  tokenSymbol: string;
   onCreated: () => Promise<void>;
 }
 
@@ -30,6 +31,7 @@ export function CreateSlaForm({
   wallet,
   isOnChainMode,
   networkPassphrase,
+  tokenSymbol,
   onCreated,
 }: CreateSlaFormProps) {
   const [title, setTitle] = useState("");
@@ -43,9 +45,16 @@ export function CreateSlaForm({
   const [rebatePct, setRebatePct] = useState("5");
   const [collateralUsdc, setCollateralUsdc] = useState("2500");
   const [durationDays, setDurationDays] = useState("30");
+  const [startDelayMin, setStartDelayMin] = useState("0");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (oracles.length > 0 && !oracles.some((o) => o.id === oracleId)) {
+      setOracleId(oracles[0].id);
+    }
+  }, [oracles, oracleId]);
 
   const handleMetricChange = (next: typeof metricType) => {
     setMetricType(next);
@@ -66,6 +75,11 @@ export function CreateSlaForm({
       const parsedThresholdBps = Math.round(Number(thresholdBps));
       const rebateBpsPerUnit = Math.round(Number(rebatePct) * 100);
       const days = Number(durationDays);
+      const delayMin = Number(startDelayMin);
+      const startTime =
+        Number.isFinite(delayMin) && delayMin > 0
+          ? Math.floor(Date.now() / 1000) + Math.round(delayMin * 60)
+          : undefined;
 
       if (isOnChainMode) {
         if (!wallet || wallet.source !== "freighter") {
@@ -79,6 +93,7 @@ export function CreateSlaForm({
           thresholdBps: parsedThresholdBps,
           rebateBpsPerUnit,
           collateralStroops,
+          startTime,
           durationDays: days,
         });
         const signedXdr = await signWithFreighter(xdr, networkPassphrase, wallet.address);
@@ -98,6 +113,7 @@ export function CreateSlaForm({
           thresholdBps: parsedThresholdBps,
           rebateBpsPerUnit,
           collateralStroops,
+          startTime,
           durationDays: days,
         });
         setMsg("SLA agreement created and collateral locked in sandbox.");
@@ -118,7 +134,7 @@ export function CreateSlaForm({
     >
       <div className="flex items-center justify-between">
         <h2 className="text-base font-semibold text-white">
-          Post USDC Collateral for New B2B SLA
+          Post {tokenSymbol} Collateral for New B2B SLA
         </h2>
         <span className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-amber-300">
           {isOnChainMode ? "On-Chain (Freighter)" : "Sandbox Mode"}
@@ -128,16 +144,18 @@ export function CreateSlaForm({
         Lock collateral in `sla-vault` and bind a verified telemetry oracle from `oracle-registry` to enforce automatic rebates.
       </p>
 
-      <div>
-        <label className="block text-xs text-slate-300">Agreement Title</label>
-        <input
-          required
-          placeholder="e.g. EU-West Kubernetes 99.99% Uptime SLA"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-        />
-      </div>
+      {!isOnChainMode && (
+        <div>
+          <label className="block text-xs text-slate-300">Agreement Title</label>
+          <input
+            required
+            placeholder="e.g. EU-West Kubernetes 99.99% Uptime SLA"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+          />
+        </div>
+      )}
 
       <div className="grid gap-4 sm:grid-cols-2">
         <div>
@@ -178,16 +196,18 @@ export function CreateSlaForm({
         />
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div>
-          <label className="block text-xs text-slate-300">Threshold Label</label>
-          <input
-            required
-            value={thresholdLabel}
-            onChange={(e) => setThresholdLabel(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-          />
-        </div>
+      <div className={`grid gap-4 ${isOnChainMode ? "" : "sm:grid-cols-2"}`}>
+        {!isOnChainMode && (
+          <div>
+            <label className="block text-xs text-slate-300">Threshold Label</label>
+            <input
+              required
+              value={thresholdLabel}
+              onChange={(e) => setThresholdLabel(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+        )}
         <div>
           <label className="block text-xs text-slate-300">
             Threshold Value (bps / metric units)
@@ -203,9 +223,9 @@ export function CreateSlaForm({
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-4">
         <div>
-          <label className="block text-xs text-slate-300">Collateral (USDC)</label>
+          <label className="block text-xs text-slate-300">Collateral ({tokenSymbol})</label>
           <input
             type="number"
             min="1"
@@ -233,6 +253,16 @@ export function CreateSlaForm({
             max="365"
             value={durationDays}
             onChange={(e) => setDurationDays(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+          />
+        </div>
+        <div>
+          <label className="block text-xs text-slate-300">Start Delay (Min)</label>
+          <input
+            type="number"
+            min="0"
+            value={startDelayMin}
+            onChange={(e) => setStartDelayMin(e.target.value)}
             className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
           />
         </div>

@@ -7,11 +7,14 @@ import {
 } from "@slaguard/sdk";
 import {
   buildCancelSlaTx,
+  buildChallengeRebateTx,
   buildCreateSlaTx,
+  buildFinalizeRebateTx,
   buildRegisterOracleTx,
   buildReleaseCollateralTx,
   buildRotateOracleKeyTx,
   buildSetOracleStatusTx,
+  buildStakeOracleTx,
   buildSubmitBreachTx,
   buildTopUpCollateralTx,
   isValidStellarAddress,
@@ -20,6 +23,12 @@ import {
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import {
+  dispatchErpCreditNote,
+  queryDatadogMetric,
+  queryPrometheusMetric,
+  verifyHmacSignature,
+} from "../adapters/telemetryAdapters.js";
 import type { AppConfig } from "../config.js";
 import type { SlaRow, SlaStore } from "../db.js";
 import type { SorobanIndexer } from "../indexer.js";
@@ -29,11 +38,19 @@ const StellarAddressSchema = z
   .string()
   .refine(isValidStellarAddress, { message: "Invalid Stellar address" });
 
-const MetricTypeSchema = z.enum(["CloudUptime", "FreightDelivery", "ColdChainTemp"]);
+const MetricTypeSchema = z.enum([
+  "CloudUptime",
+  "FreightDelivery",
+  "ColdChainTemp",
+  "CustomBelow",
+  "CustomAbove",
+]);
 const METRIC_TYPE_INDEX: Record<z.infer<typeof MetricTypeSchema>, number> = {
   CloudUptime: 0,
   FreightDelivery: 1,
   ColdChainTemp: 2,
+  CustomBelow: 3,
+  CustomAbove: 4,
 };
 
 const CreateOracleSchema = z.object({
@@ -100,7 +117,10 @@ const TelemetryProbeSchema = z.object({
 const TxCreateSlaSchema = z.object({
   provider: StellarAddressSchema,
   client: StellarAddressSchema,
-  oracleId: z.number().int().positive(),
+  oracleId: z.number().int().positive().optional(),
+  oracleIds: z.array(z.number().int().positive()).min(1).max(5).optional(),
+  quorum: z.number().int().min(1).max(5).default(1),
+  disputeWindowSecs: z.number().int().min(0).max(7 * 86_400).default(0),
   metricType: MetricTypeSchema,
   thresholdBps: z.number().int().positive(),
   rebateBpsPerUnit: z.number().int().min(1).max(10_000),
@@ -630,6 +650,7 @@ export function registerSlaRoutes(
     const parsed = TxCreateSlaSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const d = parsed.data;
+    const oracleIds = d.oracleIds ?? (d.oracleId ? [d.oracleId] : [1]);
     const startTime = d.startTime ?? Math.floor(Date.now() / 1000);
     const endTime = startTime + d.durationDays * 86_400;
     const res = await buildCreateSlaTx({
@@ -638,11 +659,13 @@ export function registerSlaRoutes(
       vaultContractId: config.slaVaultContractId,
       provider: d.provider,
       client: d.client,
-      oracleId: d.oracleId,
+      oracleIds,
+      quorum: d.quorum,
       metricTypeIndex: METRIC_TYPE_INDEX[d.metricType],
       thresholdBps: d.thresholdBps,
       rebateBpsPerUnit: d.rebateBpsPerUnit,
       collateral: d.collateralStroops,
+      disputeWindowSecs: d.disputeWindowSecs,
       startTime,
       endTime,
     });
@@ -750,11 +773,13 @@ export function registerSlaRoutes(
     }
     const parsed = TxSubmitBreachSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const sla = store.getSla(parsed.data.slaId);
     return buildSubmitBreachTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
       vaultContractId: config.slaVaultContractId,
       submitter: parsed.data.submitter,
+      fallbackOracleId: sla?.oracle_id ?? 1,
       attestation: {
         domainId: config.domainId,
         slaId: String(parsed.data.slaId),
@@ -764,6 +789,167 @@ export function registerSlaRoutes(
         attestedAt: String(parsed.data.attestedAt),
         signature: parsed.data.signature,
       },
+    });
+  });
+
+  app.post("/api/tx/finalize-rebate", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const body = z
+      .object({ submitter: StellarAddressSchema, rebateId: z.number().int().positive() })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    return buildFinalizeRebateTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      submitter: body.data.submitter,
+      rebateId: body.data.rebateId,
+    });
+  });
+
+  app.post("/api/tx/challenge-rebate", async (request, reply) => {
+    if (!config.slaVaultContractId) {
+      return reply.code(400).send({ error: "SLA_VAULT_CONTRACT_ID is not configured" });
+    }
+    const body = z
+      .object({
+        provider: StellarAddressSchema,
+        rebateId: z.number().int().positive(),
+        reasonHashHex: z.string().regex(/^[0-9a-fA-F]{64}$/),
+      })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    return buildChallengeRebateTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      vaultContractId: config.slaVaultContractId,
+      provider: body.data.provider,
+      rebateId: body.data.rebateId,
+      reasonHashHex: body.data.reasonHashHex,
+    });
+  });
+
+  app.post("/api/tx/stake-oracle", async (request, reply) => {
+    if (!config.oracleRegistryContractId) {
+      return reply.code(400).send({ error: "ORACLE_REGISTRY_CONTRACT_ID is not configured" });
+    }
+    const body = z
+      .object({
+        owner: StellarAddressSchema,
+        oracleId: z.number().int().positive(),
+        amountStroops: z.string().regex(/^\d+$/),
+      })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    return buildStakeOracleTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.oracleRegistryContractId,
+      owner: body.data.owner,
+      oracleId: body.data.oracleId,
+      amount: body.data.amountStroops,
+    });
+  });
+
+  // Production telemetry & ERP adapters
+  app.post("/api/adapters/prometheus/probe", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const body = z
+      .object({
+        slaId: z.number().int().positive(),
+        baseUrl: z.string().url(),
+        query: z.string().min(1),
+        scaleFactor: z.number().positive().default(100),
+      })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    const reading = await queryPrometheusMetric(body.data);
+    if (!telemetryWorker) {
+      return { reading: { ...reading, observedValue: reading.observedValue.toString() } };
+    }
+    const res = await telemetryWorker.evaluateAndAttest(
+      body.data.slaId,
+      reading.observedValue,
+      reading.breachUnits,
+    );
+    return { reading: { ...reading, observedValue: reading.observedValue.toString() }, ...res };
+  });
+
+  app.post("/api/adapters/datadog/probe", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const body = z
+      .object({
+        slaId: z.number().int().positive(),
+        query: z.string().min(1),
+        apiKey: z.string().min(1),
+        appKey: z.string().min(1),
+        site: z.string().optional(),
+        scaleFactor: z.number().positive().default(100),
+      })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    const reading = await queryDatadogMetric(body.data);
+    if (!telemetryWorker) {
+      return { reading: { ...reading, observedValue: reading.observedValue.toString() } };
+    }
+    const res = await telemetryWorker.evaluateAndAttest(
+      body.data.slaId,
+      reading.observedValue,
+      reading.breachUnits,
+    );
+    return { reading: { ...reading, observedValue: reading.observedValue.toString() }, ...res };
+  });
+
+  app.post("/api/adapters/webhook/:slaId", async (request, reply) => {
+    const slaId = Number((request.params as { slaId: string }).slaId);
+    const secret = process.env.WEBHOOK_HMAC_SECRET || config.apiKey || "slaguard-webhook-secret";
+    const sigHeader = request.headers["x-slaguard-signature"] as string | undefined;
+    const raw = JSON.stringify(request.body ?? {});
+    if (!verifyHmacSignature(raw, secret, sigHeader)) {
+      return reply.code(401).send({ error: "Invalid HMAC signature" });
+    }
+    const body = z
+      .object({
+        observedValue: z.string().regex(/^-?\d+$/),
+        breachUnits: z.number().int().min(1).max(20).default(1),
+      })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    if (!telemetryWorker) {
+      return reply.code(503).send({ error: "Telemetry worker not initialized" });
+    }
+    return telemetryWorker.evaluateAndAttest(
+      slaId,
+      BigInt(body.data.observedValue),
+      body.data.breachUnits,
+    );
+  });
+
+  app.post("/api/adapters/erp/dispatch", async (request, reply) => {
+    if (!requireApiKey(config, request, reply)) return;
+    const body = z
+      .object({
+        webhookUrl: z.string().url(),
+        secret: z.string().min(8),
+        slaId: z.number().int().positive(),
+        rebateId: z.number().int().positive(),
+        client: StellarAddressSchema,
+        amountStroops: z.string().regex(/^\d+$/),
+        txHash: z.string().min(1),
+      })
+      .safeParse(request.body);
+    if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+    const amountUsdc = (Number(body.data.amountStroops) / 10_000_000).toFixed(2);
+    return dispatchErpCreditNote(body.data.webhookUrl, body.data.secret, {
+      creditNoteId: `SLAGRD-CN-${body.data.rebateId}`,
+      slaId: body.data.slaId,
+      client: body.data.client,
+      amountStroops: body.data.amountStroops,
+      amountUsdc,
+      txHash: body.data.txHash,
+      timestamp: Math.floor(Date.now() / 1000),
     });
   });
 

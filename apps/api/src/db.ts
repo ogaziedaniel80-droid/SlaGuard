@@ -34,7 +34,7 @@ export interface SlaRow {
   client: string;
   oracle_id: number;
   oracle_pubkey: string;
-  metric_type: "CloudUptime" | "FreightDelivery" | "ColdChainTemp";
+  metric_type: "CloudUptime" | "FreightDelivery" | "ColdChainTemp" | "CustomBelow" | "CustomAbove";
   threshold_label: string;
   threshold_bps: number;
   rebate_bps_per_unit: number;
@@ -87,6 +87,12 @@ export function formatThresholdLabel(
   }
   if (metricType === "FreightDelivery") {
     return `<= ${(thresholdBps / 100).toFixed(1)}h delivery`;
+  }
+  if (metricType === "CustomBelow") {
+    return `>= ${thresholdBps} (min threshold)`;
+  }
+  if (metricType === "CustomAbove") {
+    return `<= ${thresholdBps} (max threshold)`;
   }
   return `>= ${(thresholdBps / 100).toFixed(2)}% uptime`;
 }

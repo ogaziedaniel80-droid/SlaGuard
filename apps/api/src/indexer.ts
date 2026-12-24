@@ -194,7 +194,9 @@ export class SorobanIndexer {
             id: topicId,
             provider: String(p.provider ?? ""),
             client: String(p.client ?? ""),
-            oracleId: Number(p.oracle_id ?? 1),
+            oracleId: Array.isArray(p.oracle_ids) && p.oracle_ids.length > 0
+              ? Number(p.oracle_ids[0])
+              : Number(p.oracle_id ?? 1),
             metricType:
               p.metric_type !== undefined ? normalizeMetricType(p.metric_type) : undefined,
             thresholdBps:
@@ -259,7 +261,9 @@ export class SorobanIndexer {
         id: Number(onChain.id),
         provider: String(onChain.provider),
         client: String(onChain.client),
-        oracleId: Number(onChain.oracle_id),
+        oracleId: Array.isArray(onChain.oracle_ids) && onChain.oracle_ids.length > 0
+          ? Number(onChain.oracle_ids[0])
+          : 1,
         metricType: normalizeMetricType(onChain.metric_type),
         thresholdBps: Number(onChain.threshold_bps),
         collateral: String(onChain.collateral),

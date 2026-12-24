@@ -8,7 +8,7 @@ export function isThresholdBreached(
   observedValue: bigint,
 ): boolean {
   const threshold = BigInt(thresholdBps);
-  if (metricType === "CloudUptime") {
+  if (metricType === "CloudUptime" || metricType === "CustomBelow") {
     return observedValue < threshold;
   }
   return observedValue > threshold;

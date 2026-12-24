@@ -8,4 +8,7 @@ pub enum OracleError {
     NotInitialized = 2,
     OracleNotFound = 3,
     Unauthorized = 4,
+    InvalidAmount = 5,
+    StakingNotConfigured = 6,
+    InsufficientStake = 7,
 }

@@ -11,15 +11,17 @@ mod test;
 pub use attestation::{encode_attestation_payload, ATTESTATION_MAGIC, ATTESTATION_PAYLOAD_LEN};
 pub use errors::SlaError;
 pub use types::{
-    BreachAttestation, Config, DataKey, MetricType, Oracle, OracleRegistryClient, SlaAgreement,
-    SlaStatus,
+    BreachAttestation, Config, DataKey, MetricType, Oracle, OracleRegistryClient, OracleSignature,
+    PendingRebate, RebateStatus, SlaAgreement, SlaStatus,
 };
 
-use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env};
+use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, Vec};
 
 const MAX_FEE_BPS: u32 = 500; // 5.00%
 const BPS_DENOMINATOR: i128 = 10_000;
 const REPORTING_GRACE_SECS: u64 = 86_400; // 24h post-window oracle reporting grace
+const MAX_QUORUM_ORACLES: u32 = 5;
+const MAX_DISPUTE_WINDOW_SECS: u64 = 7 * 86_400; // 7 days max challenge window
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 const PERSISTENT_LIFETIME_THRESHOLD: u32 = 518_400;
@@ -58,6 +60,7 @@ impl SlaVaultContract {
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().set(&DataKey::NextSlaId, &1u64);
+        env.storage().instance().set(&DataKey::NextRebateId, &1u64);
         extend_instance(&env);
         Ok(())
     }
@@ -67,11 +70,13 @@ impl SlaVaultContract {
         env: Env,
         provider: Address,
         client: Address,
-        oracle_id: u64,
+        oracle_ids: Vec<u64>,
+        quorum: u32,
         metric_type: MetricType,
         threshold_bps: u32,
         rebate_bps_per_unit: u32,
         collateral: i128,
+        dispute_window_secs: u64,
         start_time: u64,
         end_time: u64,
     ) -> Result<u64, SlaError> {
@@ -90,9 +95,28 @@ impl SlaVaultContract {
         if rebate_bps_per_unit == 0 || rebate_bps_per_unit > 10_000 {
             return Err(SlaError::InvalidRebateRate);
         }
+        if dispute_window_secs > MAX_DISPUTE_WINDOW_SECS {
+            return Err(SlaError::InvalidSchedule);
+        }
 
-        let oracle = fetch_active_oracle(&env, &config.oracle_registry, oracle_id)?;
-        let _ = oracle;
+        let oracle_count = oracle_ids.len();
+        if oracle_count == 0
+            || oracle_count > MAX_QUORUM_ORACLES
+            || quorum == 0
+            || quorum > oracle_count
+        {
+            return Err(SlaError::InvalidQuorum);
+        }
+
+        for i in 0..oracle_count {
+            let oid = oracle_ids.get(i).unwrap();
+            for j in (i + 1)..oracle_count {
+                if oracle_ids.get(j).unwrap() == oid {
+                    return Err(SlaError::DuplicateOracle);
+                }
+            }
+            let _ = fetch_active_oracle(&env, &config.oracle_registry, oid)?;
+        }
 
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&provider, &env.current_contract_address(), &collateral);
@@ -102,12 +126,16 @@ impl SlaVaultContract {
             id: sla_id,
             provider: provider.clone(),
             client: client.clone(),
-            oracle_id,
+            oracle_ids: oracle_ids.clone(),
+            quorum,
             metric_type,
             threshold_bps,
             rebate_bps_per_unit,
             collateral,
             rebated: 0,
+            pending_rebated: 0,
+            active_disputes: 0,
+            dispute_window_secs,
             last_nonce: 0,
             start_time,
             end_time,
@@ -128,11 +156,13 @@ impl SlaVaultContract {
             sla_id,
             &provider,
             &client,
-            oracle_id,
+            &oracle_ids,
+            quorum,
             metric_type,
             threshold_bps,
             collateral,
             rebate_bps_per_unit,
+            dispute_window_secs,
             start_time,
             end_time,
         );
@@ -174,8 +204,9 @@ impl SlaVaultContract {
         Ok(())
     }
 
-    /// Permissionless execution: anyone can submit a valid Ed25519-signed oracle breach attestation
-    /// to automatically compute and disburse a pro-rata rebate to the affected client.
+    /// Permissionless execution: anyone can submit a valid M-of-N Ed25519-signed oracle breach
+    /// attestation to disburse a pro-rata rebate (immediately if dispute_window_secs == 0,
+    /// or queued as a PendingRebate if dispute_window_secs > 0).
     pub fn submit_breach_attestation(
         env: Env,
         attestation: BreachAttestation,
@@ -198,7 +229,8 @@ impl SlaVaultContract {
         if sla.status != SlaStatus::Active {
             return Err(SlaError::SlaNotActive);
         }
-        if sla.collateral <= sla.rebated {
+        let available = sla.collateral - sla.rebated - sla.pending_rebated;
+        if available <= 0 {
             return Err(SlaError::CollateralExhausted);
         }
         if attestation.nonce <= sla.last_nonce {
@@ -216,19 +248,34 @@ impl SlaVaultContract {
             return Err(SlaError::ThresholdNotBreached);
         }
 
-        let oracle = fetch_active_oracle(&env, &config.oracle_registry, sla.oracle_id)?;
+        let sig_count = attestation.oracle_signatures.len();
+        if sig_count < sla.quorum {
+            return Err(SlaError::InsufficientQuorum);
+        }
 
-        attestation::verify_attestation_signature(
-            &env,
-            &config.domain_id,
-            &oracle.pubkey,
-            attestation.sla_id,
-            attestation.breach_units,
-            attestation.observed_value,
-            attestation.nonce,
-            attestation.attested_at,
-            &attestation.signature,
-        );
+        let mut signing_oracles: Vec<u64> = Vec::new(&env);
+        for i in 0..sig_count {
+            let osig = attestation.oracle_signatures.get(i).unwrap();
+            if !sla_contains_oracle(&sla.oracle_ids, osig.oracle_id) {
+                return Err(SlaError::OracleNotAuthorizedForSla);
+            }
+            if sla_contains_oracle(&signing_oracles, osig.oracle_id) {
+                return Err(SlaError::DuplicateOracle);
+            }
+            let oracle = fetch_active_oracle(&env, &config.oracle_registry, osig.oracle_id)?;
+            attestation::verify_attestation_signature(
+                &env,
+                &config.domain_id,
+                &oracle.pubkey,
+                attestation.sla_id,
+                attestation.breach_units,
+                attestation.observed_value,
+                attestation.nonce,
+                attestation.attested_at,
+                &osig.signature,
+            );
+            signing_oracles.push_back(osig.oracle_id);
+        }
 
         let raw_rebate = sla
             .collateral
@@ -236,11 +283,10 @@ impl SlaVaultContract {
             .and_then(|v| v.checked_mul(sla.rebate_bps_per_unit as i128))
             .ok_or(SlaError::InvalidAmount)?
             / BPS_DENOMINATOR;
-        let remaining = sla.collateral - sla.rebated;
-        let rebate = if raw_rebate < remaining {
+        let rebate = if raw_rebate < available {
             raw_rebate
         } else {
-            remaining
+            available
         };
         if rebate <= 0 {
             return Err(SlaError::InvalidAmount);
@@ -252,33 +298,246 @@ impl SlaVaultContract {
             / BPS_DENOMINATOR;
         let payout = rebate - fee;
 
-        let token_client = token::Client::new(&env, &config.token);
-        let contract_addr = env.current_contract_address();
-        if payout > 0 {
-            token_client.transfer(&contract_addr, &sla.client, &payout);
-        }
-        if fee > 0 {
-            token_client.transfer(&contract_addr, &config.treasury, &fee);
+        sla.last_nonce = attestation.nonce;
+
+        if sla.dispute_window_secs == 0 {
+            disburse_rebate_tokens(&env, &config, &sla.client, payout, fee);
+            sla.rebated += rebate;
+            env.storage().persistent().set(&key, &sla);
+            extend_persistent(&env, &key);
+            extend_instance(&env);
+
+            events::emit_rebate_disbursed(
+                &env,
+                sla.id,
+                &sla.client,
+                attestation.breach_units,
+                attestation.observed_value,
+                attestation.nonce,
+                payout,
+                fee,
+                sla.rebated,
+            );
+            return Ok(payout);
         }
 
-        sla.rebated += rebate;
-        sla.last_nonce = attestation.nonce;
+        let now = env.ledger().timestamp();
+        let unlock_at = now + sla.dispute_window_secs;
+        let rebate_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextRebateId)
+            .unwrap_or(1);
+
+        let pending = PendingRebate {
+            id: rebate_id,
+            sla_id: sla.id,
+            client: sla.client.clone(),
+            breach_units: attestation.breach_units,
+            observed_value: attestation.observed_value,
+            nonce: attestation.nonce,
+            rebate,
+            payout,
+            fee,
+            proposed_at: now,
+            unlock_at,
+            status: RebateStatus::Pending,
+            oracle_ids: signing_oracles,
+            reason_hash: BytesN::from_array(&env, &[0u8; 32]),
+        };
+
+        let rkey = DataKey::PendingRebate(rebate_id);
+        env.storage().persistent().set(&rkey, &pending);
+        extend_persistent(&env, &rkey);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextRebateId, &(rebate_id + 1));
+
+        sla.pending_rebated += rebate;
         env.storage().persistent().set(&key, &sla);
         extend_persistent(&env, &key);
+        extend_instance(&env);
+
+        events::emit_rebate_proposed(&env, rebate_id, sla.id, &sla.client, payout, fee, unlock_at);
+        Ok(payout)
+    }
+
+    /// Finalize an undisputed pending rebate after its challenge window expires.
+    pub fn finalize_rebate(env: Env, rebate_id: u64) -> Result<i128, SlaError> {
+        let config = read_config(&env)?;
+        if config.paused {
+            return Err(SlaError::ContractPaused);
+        }
+        let rkey = DataKey::PendingRebate(rebate_id);
+        let mut pending: PendingRebate = env
+            .storage()
+            .persistent()
+            .get(&rkey)
+            .ok_or(SlaError::RebateNotFound)?;
+
+        if pending.status != RebateStatus::Pending {
+            return Err(SlaError::RebateNotPending);
+        }
+        if env.ledger().timestamp() < pending.unlock_at {
+            return Err(SlaError::DisputeWindowActive);
+        }
+
+        let skey = DataKey::Sla(pending.sla_id);
+        let mut sla: SlaAgreement = env
+            .storage()
+            .persistent()
+            .get(&skey)
+            .ok_or(SlaError::SlaNotFound)?;
+
+        disburse_rebate_tokens(&env, &config, &pending.client, pending.payout, pending.fee);
+
+        sla.pending_rebated -= pending.rebate;
+        sla.rebated += pending.rebate;
+        pending.status = RebateStatus::Finalized;
+
+        env.storage().persistent().set(&rkey, &pending);
+        env.storage().persistent().set(&skey, &sla);
+        extend_persistent(&env, &rkey);
+        extend_persistent(&env, &skey);
         extend_instance(&env);
 
         events::emit_rebate_disbursed(
             &env,
             sla.id,
-            &sla.client,
-            attestation.breach_units,
-            attestation.observed_value,
-            attestation.nonce,
-            payout,
-            fee,
+            &pending.client,
+            pending.breach_units,
+            pending.observed_value,
+            pending.nonce,
+            pending.payout,
+            pending.fee,
             sla.rebated,
         );
-        Ok(payout)
+        Ok(pending.payout)
+    }
+
+    /// Provider challenges a pending rebate before its dispute window closes.
+    pub fn challenge_rebate(
+        env: Env,
+        rebate_id: u64,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), SlaError> {
+        let config = read_config(&env)?;
+        if config.paused {
+            return Err(SlaError::ContractPaused);
+        }
+        let rkey = DataKey::PendingRebate(rebate_id);
+        let mut pending: PendingRebate = env
+            .storage()
+            .persistent()
+            .get(&rkey)
+            .ok_or(SlaError::RebateNotFound)?;
+
+        if pending.status != RebateStatus::Pending {
+            return Err(SlaError::RebateNotPending);
+        }
+        if env.ledger().timestamp() >= pending.unlock_at {
+            return Err(SlaError::DisputeWindowClosed);
+        }
+
+        let skey = DataKey::Sla(pending.sla_id);
+        let mut sla: SlaAgreement = env
+            .storage()
+            .persistent()
+            .get(&skey)
+            .ok_or(SlaError::SlaNotFound)?;
+
+        sla.provider.require_auth();
+
+        pending.status = RebateStatus::Disputed;
+        pending.reason_hash = reason_hash.clone();
+        sla.active_disputes += 1;
+
+        env.storage().persistent().set(&rkey, &pending);
+        env.storage().persistent().set(&skey, &sla);
+        extend_persistent(&env, &rkey);
+        extend_persistent(&env, &skey);
+        extend_instance(&env);
+
+        events::emit_rebate_challenged(&env, rebate_id, sla.id, &sla.provider, &reason_hash);
+        Ok(())
+    }
+
+    /// Admin/arbiter resolves a disputed rebate, optionally slashing signing oracles if rejected.
+    pub fn resolve_dispute(
+        env: Env,
+        rebate_id: u64,
+        uphold_rebate: bool,
+        slash_amount_per_oracle: i128,
+    ) -> Result<(), SlaError> {
+        let config = read_config(&env)?;
+        config.admin.require_auth();
+
+        let rkey = DataKey::PendingRebate(rebate_id);
+        let mut pending: PendingRebate = env
+            .storage()
+            .persistent()
+            .get(&rkey)
+            .ok_or(SlaError::RebateNotFound)?;
+
+        if pending.status != RebateStatus::Disputed {
+            return Err(SlaError::RebateNotDisputed);
+        }
+
+        let skey = DataKey::Sla(pending.sla_id);
+        let mut sla: SlaAgreement = env
+            .storage()
+            .persistent()
+            .get(&skey)
+            .ok_or(SlaError::SlaNotFound)?;
+
+        sla.active_disputes = sla.active_disputes.saturating_sub(1);
+        sla.pending_rebated -= pending.rebate;
+
+        let mut slashed_count: u32 = 0;
+        if uphold_rebate {
+            disburse_rebate_tokens(&env, &config, &pending.client, pending.payout, pending.fee);
+            sla.rebated += pending.rebate;
+            pending.status = RebateStatus::Finalized;
+            events::emit_rebate_disbursed(
+                &env,
+                sla.id,
+                &pending.client,
+                pending.breach_units,
+                pending.observed_value,
+                pending.nonce,
+                pending.payout,
+                pending.fee,
+                sla.rebated,
+            );
+        } else {
+            pending.status = RebateStatus::Rejected;
+            if slash_amount_per_oracle > 0 {
+                let registry = OracleRegistryClient::new(&env, &config.oracle_registry);
+                let self_addr = env.current_contract_address();
+                for i in 0..pending.oracle_ids.len() {
+                    let oid = pending.oracle_ids.get(i).unwrap();
+                    if let Ok(Ok(slashed)) = registry.try_slash_oracle(
+                        &self_addr,
+                        &oid,
+                        &slash_amount_per_oracle,
+                        &sla.provider,
+                    ) {
+                        if slashed > 0 {
+                            slashed_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        env.storage().persistent().set(&rkey, &pending);
+        env.storage().persistent().set(&skey, &sla);
+        extend_persistent(&env, &rkey);
+        extend_persistent(&env, &skey);
+        extend_instance(&env);
+
+        events::emit_dispute_resolved(&env, rebate_id, sla.id, uphold_rebate, slashed_count);
+        Ok(())
     }
 
     pub fn cancel_sla(env: Env, sla_id: u64) -> Result<i128, SlaError> {
@@ -330,6 +589,9 @@ impl SlaVaultContract {
 
         if env.ledger().timestamp() < sla.end_time + REPORTING_GRACE_SECS {
             return Err(SlaError::ReportingWindowOpen);
+        }
+        if sla.pending_rebated > 0 || sla.active_disputes > 0 {
+            return Err(SlaError::PendingRebatesExist);
         }
 
         let release_amount = sla.collateral - sla.rebated;
@@ -434,8 +696,51 @@ impl SlaVaultContract {
 
     pub fn remaining_collateral(env: Env, sla_id: u64) -> Result<i128, SlaError> {
         let sla = Self::get_sla(env, sla_id)?;
-        Ok(sla.collateral - sla.rebated)
+        Ok(sla.collateral - sla.rebated - sla.pending_rebated)
     }
+
+    pub fn get_pending_rebate(env: Env, rebate_id: u64) -> Result<PendingRebate, SlaError> {
+        let key = DataKey::PendingRebate(rebate_id);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .ok_or(SlaError::RebateNotFound)
+    }
+
+    pub fn rebate_count(env: Env) -> u64 {
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextRebateId)
+            .unwrap_or(1);
+        next_id.saturating_sub(1)
+    }
+}
+
+fn disburse_rebate_tokens(
+    env: &Env,
+    config: &Config,
+    client: &Address,
+    payout: i128,
+    fee: i128,
+) {
+    let token_client = token::Client::new(env, &config.token);
+    let contract_addr = env.current_contract_address();
+    if payout > 0 {
+        token_client.transfer(&contract_addr, client, &payout);
+    }
+    if fee > 0 {
+        token_client.transfer(&contract_addr, &config.treasury, &fee);
+    }
+}
+
+fn sla_contains_oracle(oracles: &Vec<u64>, target: u64) -> bool {
+    for i in 0..oracles.len() {
+        if oracles.get(i).unwrap() == target {
+            return true;
+        }
+    }
+    false
 }
 
 fn fetch_active_oracle(
@@ -457,8 +762,10 @@ fn fetch_active_oracle(
 fn is_threshold_breached(metric_type: MetricType, threshold_bps: u32, observed_value: i64) -> bool {
     let threshold = threshold_bps as i64;
     match metric_type {
-        MetricType::CloudUptime => observed_value < threshold,
-        MetricType::FreightDelivery | MetricType::ColdChainTemp => observed_value > threshold,
+        MetricType::CloudUptime | MetricType::CustomBelow => observed_value < threshold,
+        MetricType::FreightDelivery | MetricType::ColdChainTemp | MetricType::CustomAbove => {
+            observed_value > threshold
+        }
     }
 }
 

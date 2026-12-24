@@ -1,5 +1,5 @@
 use crate::types::MetricType;
-use soroban_sdk::{contractevent, Address, Env};
+use soroban_sdk::{contractevent, Address, BytesN, Env, Vec};
 
 #[contractevent(topics = ["sla", "new"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -8,11 +8,13 @@ pub struct SlaCreated {
     pub sla_id: u64,
     pub provider: Address,
     pub client: Address,
-    pub oracle_id: u64,
+    pub oracle_ids: Vec<u64>,
+    pub quorum: u32,
     pub metric_type: MetricType,
     pub threshold_bps: u32,
     pub collateral: i128,
     pub rebate_bps_per_unit: u32,
+    pub dispute_window_secs: u64,
     pub start_time: u64,
     pub end_time: u64,
 }
@@ -73,17 +75,54 @@ pub struct PauseChanged {
     pub paused: bool,
 }
 
+#[contractevent(topics = ["sla", "propose"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebateProposed {
+    #[topic]
+    pub rebate_id: u64,
+    #[topic]
+    pub sla_id: u64,
+    pub client: Address,
+    pub payout: i128,
+    pub fee: i128,
+    pub unlock_at: u64,
+}
+
+#[contractevent(topics = ["sla", "challenge"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebateChallenged {
+    #[topic]
+    pub rebate_id: u64,
+    #[topic]
+    pub sla_id: u64,
+    pub provider: Address,
+    pub reason_hash: BytesN<32>,
+}
+
+#[contractevent(topics = ["sla", "resolve"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeResolved {
+    #[topic]
+    pub rebate_id: u64,
+    #[topic]
+    pub sla_id: u64,
+    pub upheld: bool,
+    pub slashed_oracles: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_sla_created(
     env: &Env,
     sla_id: u64,
     provider: &Address,
     client: &Address,
-    oracle_id: u64,
+    oracle_ids: &Vec<u64>,
+    quorum: u32,
     metric_type: MetricType,
     threshold_bps: u32,
     collateral: i128,
     rebate_bps_per_unit: u32,
+    dispute_window_secs: u64,
     start_time: u64,
     end_time: u64,
 ) {
@@ -91,11 +130,13 @@ pub fn emit_sla_created(
         sla_id,
         provider: provider.clone(),
         client: client.clone(),
-        oracle_id,
+        oracle_ids: oracle_ids.clone(),
+        quorum,
         metric_type,
         threshold_bps,
         collateral,
         rebate_bps_per_unit,
+        dispute_window_secs,
         start_time,
         end_time,
     }
@@ -176,4 +217,56 @@ pub fn emit_config_updated(
 
 pub fn emit_pause_changed(env: &Env, paused: bool) {
     PauseChanged { paused }.publish(env);
+}
+
+pub fn emit_rebate_proposed(
+    env: &Env,
+    rebate_id: u64,
+    sla_id: u64,
+    client: &Address,
+    payout: i128,
+    fee: i128,
+    unlock_at: u64,
+) {
+    RebateProposed {
+        rebate_id,
+        sla_id,
+        client: client.clone(),
+        payout,
+        fee,
+        unlock_at,
+    }
+    .publish(env);
+}
+
+pub fn emit_rebate_challenged(
+    env: &Env,
+    rebate_id: u64,
+    sla_id: u64,
+    provider: &Address,
+    reason_hash: &BytesN<32>,
+) {
+    RebateChallenged {
+        rebate_id,
+        sla_id,
+        provider: provider.clone(),
+        reason_hash: reason_hash.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_dispute_resolved(
+    env: &Env,
+    rebate_id: u64,
+    sla_id: u64,
+    upheld: bool,
+    slashed_oracles: u32,
+) {
+    DisputeResolved {
+        rebate_id,
+        sla_id,
+        upheld,
+        slashed_oracles,
+    }
+    .publish(env);
 }

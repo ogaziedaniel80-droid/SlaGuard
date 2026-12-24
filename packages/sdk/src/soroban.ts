@@ -14,6 +14,8 @@ import type {
   OnChainConfig,
   OnChainOracle,
   OnChainSla,
+  OracleSignatureEntry,
+  QuorumBreachAttestation,
   SignedBreachAttestation,
   SlaStatusName,
 } from "./types.js";
@@ -25,14 +27,41 @@ export function isValidStellarAddress(address: string): boolean {
 }
 
 /**
- * Encodes a SignedBreachAttestation into a Soroban `ScVal` map with
- * alphabetically sorted keys matching `contracts/sla-vault/src/types.rs::BreachAttestation`.
+ * Encodes a SignedBreachAttestation or QuorumBreachAttestation into a Soroban `ScVal` map
+ * with alphabetically sorted keys matching `contracts/sla-vault/src/types.rs::BreachAttestation`.
  */
-export function attestationToScVal(att: SignedBreachAttestation): xdr.ScVal {
-  const sigBytes = hexToBytes(att.signature);
-  if (sigBytes.length !== 64) {
-    throw new Error(`Expected 64-byte signature, got ${sigBytes.length}`);
-  }
+export function attestationToScVal(
+  att: SignedBreachAttestation | QuorumBreachAttestation,
+  fallbackOracleId?: bigint | number,
+): xdr.ScVal {
+  const entries: OracleSignatureEntry[] =
+    "oracleSignatures" in att
+      ? att.oracleSignatures
+      : [
+          {
+            oracleId: fallbackOracleId ?? 1n,
+            signature: att.signature,
+          },
+        ];
+
+  const sigVec = entries.map((entry) => {
+    const sigBytes = hexToBytes(entry.signature);
+    if (sigBytes.length !== 64) {
+      throw new Error(`Expected 64-byte signature, got ${sigBytes.length}`);
+    }
+    return xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol("oracle_id"),
+        val: nativeToScVal(BigInt(entry.oracleId), { type: "u64" }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol("signature"),
+        val: xdr.ScVal.scvBytes(
+          sigBytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0],
+        ),
+      }),
+    ]);
+  });
 
   return xdr.ScVal.scvMap([
     new xdr.ScMapEntry({
@@ -52,10 +81,8 @@ export function attestationToScVal(att: SignedBreachAttestation): xdr.ScVal {
       val: nativeToScVal(BigInt(att.observedValue), { type: "i64" }),
     }),
     new xdr.ScMapEntry({
-      key: xdr.ScVal.scvSymbol("signature"),
-      val: xdr.ScVal.scvBytes(
-        sigBytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0],
-      ),
+      key: xdr.ScVal.scvSymbol("oracle_signatures"),
+      val: xdr.ScVal.scvVec(sigVec),
     }),
     new xdr.ScMapEntry({
       key: xdr.ScVal.scvSymbol("sla_id"),
@@ -69,7 +96,8 @@ export async function buildSubmitBreachTx(params: {
   networkPassphrase: string;
   vaultContractId: string;
   submitter: string;
-  attestation: SignedBreachAttestation;
+  attestation: SignedBreachAttestation | QuorumBreachAttestation;
+  fallbackOracleId?: bigint | number;
 }): Promise<{ xdr: string }> {
   const server = new rpc.Server(params.rpcUrl);
   const account = await server.getAccount(params.submitter);
@@ -80,7 +108,10 @@ export async function buildSubmitBreachTx(params: {
     networkPassphrase: params.networkPassphrase,
   })
     .addOperation(
-      contract.call("submit_breach_attestation", attestationToScVal(params.attestation)),
+      contract.call(
+        "submit_breach_attestation",
+        attestationToScVal(params.attestation, params.fallbackOracleId),
+      ),
     )
     .setTimeout(120)
     .build();
@@ -95,17 +126,22 @@ export async function buildCreateSlaTx(params: {
   vaultContractId: string;
   provider: string;
   client: string;
-  oracleId: bigint | number;
+  oracleIds: Array<bigint | number>;
+  quorum?: number;
   metricTypeIndex: number;
   thresholdBps: number;
   rebateBpsPerUnit: number;
   collateral: string | bigint;
+  disputeWindowSecs?: number;
   startTime: number;
   endTime: number;
 }): Promise<{ xdr: string }> {
   const server = new rpc.Server(params.rpcUrl);
   const account = await server.getAccount(params.provider);
   const contract = new Contract(params.vaultContractId);
+  const oracleVec = xdr.ScVal.scvVec(
+    params.oracleIds.map((id) => nativeToScVal(BigInt(id), { type: "u64" })),
+  );
 
   const tx = new TransactionBuilder(account, {
     fee: "100000",
@@ -116,11 +152,13 @@ export async function buildCreateSlaTx(params: {
         "create_sla",
         new Address(params.provider).toScVal(),
         new Address(params.client).toScVal(),
-        nativeToScVal(BigInt(params.oracleId), { type: "u64" }),
+        oracleVec,
+        nativeToScVal(params.quorum ?? 1, { type: "u32" }),
         xdr.ScVal.scvU32(params.metricTypeIndex),
         nativeToScVal(params.thresholdBps, { type: "u32" }),
         nativeToScVal(params.rebateBpsPerUnit, { type: "u32" }),
         nativeToScVal(BigInt(params.collateral), { type: "i128" }),
+        nativeToScVal(BigInt(params.disputeWindowSecs ?? 0), { type: "u64" }),
         nativeToScVal(BigInt(params.startTime), { type: "u64" }),
         nativeToScVal(BigInt(params.endTime), { type: "u64" }),
       ),
@@ -208,6 +246,69 @@ export function buildCancelSlaTx(params: {
     sourceAccount: params.provider,
     method: "cancel_sla",
     args: [nativeToScVal(BigInt(params.slaId), { type: "u64" })],
+  });
+}
+
+export function buildFinalizeRebateTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+  submitter: string;
+  rebateId: bigint | number;
+}): Promise<{ xdr: string }> {
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    sourceAccount: params.submitter,
+    method: "finalize_rebate",
+    args: [nativeToScVal(BigInt(params.rebateId), { type: "u64" })],
+  });
+}
+
+export function buildChallengeRebateTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  vaultContractId: string;
+  provider: string;
+  rebateId: bigint | number;
+  reasonHashHex: string;
+}): Promise<{ xdr: string }> {
+  const hashBytes = hexToBytes(params.reasonHashHex);
+  if (hashBytes.length !== 32) {
+    throw new Error(`Expected 32-byte reasonHash, got ${hashBytes.length}`);
+  }
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.vaultContractId,
+    sourceAccount: params.provider,
+    method: "challenge_rebate",
+    args: [
+      nativeToScVal(BigInt(params.rebateId), { type: "u64" }),
+      xdr.ScVal.scvBytes(hashBytes as unknown as Parameters<typeof xdr.ScVal.scvBytes>[0]),
+    ],
+  });
+}
+
+export function buildStakeOracleTx(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  registryContractId: string;
+  owner: string;
+  oracleId: bigint | number;
+  amount: string | bigint;
+}): Promise<{ xdr: string }> {
+  return buildPreparedContractTx({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    contractId: params.registryContractId,
+    sourceAccount: params.owner,
+    method: "stake_oracle",
+    args: [
+      nativeToScVal(BigInt(params.oracleId), { type: "u64" }),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
   });
 }
 
@@ -358,6 +459,8 @@ export function normalizeMetricType(raw: unknown): MetricTypeName {
   const val = Array.isArray(raw) ? raw[0] : raw;
   if (val === 1 || val === "1" || val === "FreightDelivery") return "FreightDelivery";
   if (val === 2 || val === "2" || val === "ColdChainTemp") return "ColdChainTemp";
+  if (val === 3 || val === "3" || val === "CustomBelow") return "CustomBelow";
+  if (val === 4 || val === "4" || val === "CustomAbove") return "CustomAbove";
   return "CloudUptime";
 }
 

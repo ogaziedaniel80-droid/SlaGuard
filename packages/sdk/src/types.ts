@@ -1,16 +1,27 @@
-export type MetricTypeName = "CloudUptime" | "FreightDelivery" | "ColdChainTemp";
+export type MetricTypeName =
+  | "CloudUptime"
+  | "FreightDelivery"
+  | "ColdChainTemp"
+  | "CustomBelow"
+  | "CustomAbove";
 export type SlaStatusName = "Active" | "Settled" | "Cancelled";
+export type RebateStatusName = "Pending" | "Finalized" | "Disputed" | "Rejected";
 
 export interface OnChainSla {
   id: bigint;
   provider: string;
   client: string;
-  oracle_id: bigint;
+  oracle_ids: bigint[];
+  quorum: number;
   metric_type: unknown;
   threshold_bps: number;
   rebate_bps_per_unit: number;
   collateral: bigint;
   rebated: bigint;
+  pending_rebated: bigint;
+  yield_shares: bigint;
+  active_disputes: number;
+  dispute_window_secs: bigint;
   last_nonce: bigint;
   start_time: bigint;
   end_time: bigint;
@@ -25,6 +36,7 @@ export interface OnChainConfig {
   fee_bps: number;
   domain_id: Uint8Array;
   paused: boolean;
+  yield_vault?: string | null;
 }
 
 export interface OnChainOracle {
@@ -34,6 +46,8 @@ export interface OnChainOracle {
   category: string;
   pubkey: Uint8Array;
   active: boolean;
+  staked_amount: bigint;
+  slashed_amount: bigint;
   created_at: bigint;
   updated_at: bigint;
 }
@@ -56,6 +70,21 @@ export interface SignedBreachAttestation {
   nonce: string;
   attestedAt: string;
   signature: string;
+}
+
+export interface OracleSignatureEntry {
+  oracleId: string | number | bigint;
+  signature: string;
+}
+
+export interface QuorumBreachAttestation {
+  domainId: string;
+  slaId: string;
+  breachUnits: number;
+  observedValue: string;
+  nonce: string;
+  attestedAt: string;
+  oracleSignatures: OracleSignatureEntry[];
 }
 
 export interface OracleKeypair {

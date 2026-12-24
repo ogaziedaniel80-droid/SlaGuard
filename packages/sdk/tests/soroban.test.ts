@@ -18,7 +18,7 @@ describe("Soroban ScVal BreachAttestation encoding", () => {
       kp.privateKeyHex,
     );
 
-    const scVal = attestationToScVal(att);
+    const scVal = attestationToScVal(att, 1);
     const entries = scVal.value as unknown as xdr.ScMapEntry[];
     const keys = entries.map((e) => String(e.key.value));
     expect(keys).toEqual([
@@ -26,7 +26,7 @@ describe("Soroban ScVal BreachAttestation encoding", () => {
       "breach_units",
       "nonce",
       "observed_value",
-      "signature",
+      "oracle_signatures",
       "sla_id",
     ]);
 
@@ -34,6 +34,8 @@ describe("Soroban ScVal BreachAttestation encoding", () => {
     expect(native.sla_id).toBe(1n);
     expect(native.breach_units).toBe(2);
     expect(native.observed_value).toBe(9850n);
+    expect(Array.isArray(native.oracle_signatures)).toBe(true);
+    expect((native.oracle_signatures as Array<Record<string, unknown>>)[0].oracle_id).toBe(1n);
   });
 
   it("validates Stellar G-addresses and C-contract addresses", () => {

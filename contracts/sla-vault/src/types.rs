@@ -29,6 +29,14 @@ pub trait OracleRegistryInterface {
     ) -> i128;
 }
 
+#[allow(dead_code)]
+#[contractclient(name = "YieldVaultClient")]
+pub trait YieldVaultInterface {
+    fn deposit(env: Env, from: Address, amount: i128) -> i128;
+    fn withdraw(env: Env, to: Address, shares: i128) -> i128;
+    fn preview_redeem(env: Env, shares: i128) -> i128;
+}
+
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -69,6 +77,7 @@ pub struct Config {
     pub fee_bps: u32,
     pub domain_id: BytesN<32>,
     pub paused: bool,
+    pub yield_vault: Option<Address>,
 }
 
 #[contracttype]
@@ -85,6 +94,7 @@ pub struct SlaAgreement {
     pub collateral: i128,
     pub rebated: i128,
     pub pending_rebated: i128,
+    pub yield_shares: i128,
     pub active_disputes: u32,
     pub dispute_window_secs: u64,
     pub last_nonce: u64,
@@ -128,6 +138,24 @@ pub struct PendingRebate {
     pub status: RebateStatus,
     pub oracle_ids: Vec<u64>,
     pub reason_hash: BytesN<32>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlaSummary {
+    pub id: u64,
+    pub provider: Address,
+    pub client: Address,
+    pub status: SlaStatus,
+    pub collateral: i128,
+    pub rebated: i128,
+    pub pending_rebated: i128,
+    pub available_collateral: i128,
+    pub yield_shares: i128,
+    pub active_disputes: u32,
+    pub quorum: u32,
+    pub start_time: u64,
+    pub end_time: u64,
 }
 
 #[contracttype]

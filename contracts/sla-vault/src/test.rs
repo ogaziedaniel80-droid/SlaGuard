@@ -671,3 +671,201 @@ fn test_dispute_window_finalize_and_challenge_with_slashing() {
     // Now provider can release remaining 9_000_000
     assert_eq!(h.client.release_collateral(&sla_id), 9_000_000);
 }
+
+mod mock_yield {
+    use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env};
+
+    #[contracttype]
+    #[derive(Clone)]
+    enum Key {
+        Token,
+        TotalShares,
+        TotalAssets,
+    }
+
+    #[contract]
+    pub struct MockYieldVault;
+
+    #[contractimpl]
+    impl MockYieldVault {
+        pub fn init(env: Env, token: Address) {
+            env.storage().instance().set(&Key::Token, &token);
+            env.storage().instance().set(&Key::TotalShares, &0i128);
+            env.storage().instance().set(&Key::TotalAssets, &0i128);
+        }
+
+        pub fn deposit(env: Env, from: Address, amount: i128) -> i128 {
+            from.require_auth();
+            let token_addr: Address = env.storage().instance().get(&Key::Token).unwrap();
+            let tc = token::Client::new(&env, &token_addr);
+            tc.transfer(&from, &env.current_contract_address(), &amount);
+
+            let total_shares: i128 = env.storage().instance().get(&Key::TotalShares).unwrap_or(0);
+            let total_assets: i128 = env.storage().instance().get(&Key::TotalAssets).unwrap_or(0);
+            let shares = if total_shares == 0 || total_assets == 0 {
+                amount
+            } else {
+                amount * total_shares / total_assets
+            };
+            env.storage()
+                .instance()
+                .set(&Key::TotalShares, &(total_shares + shares));
+            env.storage()
+                .instance()
+                .set(&Key::TotalAssets, &(total_assets + amount));
+            shares
+        }
+
+        pub fn withdraw(env: Env, to: Address, shares: i128) -> i128 {
+            let token_addr: Address = env.storage().instance().get(&Key::Token).unwrap();
+            let total_shares: i128 = env.storage().instance().get(&Key::TotalShares).unwrap();
+            let total_assets: i128 = env.storage().instance().get(&Key::TotalAssets).unwrap();
+            let assets = shares * total_assets / total_shares;
+
+            env.storage()
+                .instance()
+                .set(&Key::TotalShares, &(total_shares - shares));
+            env.storage()
+                .instance()
+                .set(&Key::TotalAssets, &(total_assets - assets));
+
+            let tc = token::Client::new(&env, &token_addr);
+            tc.transfer(&env.current_contract_address(), &to, &assets);
+            assets
+        }
+
+        pub fn preview_redeem(env: Env, shares: i128) -> i128 {
+            let total_shares: i128 = env.storage().instance().get(&Key::TotalShares).unwrap_or(0);
+            let total_assets: i128 = env.storage().instance().get(&Key::TotalAssets).unwrap_or(0);
+            if total_shares == 0 {
+                return 0;
+            }
+            shares * total_assets / total_shares
+        }
+
+        pub fn accrue_yield(env: Env, yield_amount: i128) {
+            let total_assets: i128 = env.storage().instance().get(&Key::TotalAssets).unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&Key::TotalAssets, &(total_assets + yield_amount));
+        }
+    }
+}
+
+mod mock_factoring {
+    use crate::{SlaSummary, SlaVaultContractClient};
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct MockFactoringProtocol;
+
+    #[contractimpl]
+    impl MockFactoringProtocol {
+        pub fn check_invoice_backing(env: Env, vault: Address, sla_id: u64) -> (bool, i128) {
+            let client = SlaVaultContractClient::new(&env, &vault);
+            let healthy = client.is_sla_healthy(&sla_id);
+            let summary: SlaSummary = client.get_sla_summary(&sla_id);
+            (healthy, summary.available_collateral)
+        }
+    }
+}
+
+#[test]
+fn test_yield_bearing_collateral_and_provider_yield_release() {
+    let h = setup();
+    let token_admin = Address::generate(&h.env);
+    let (y_token, y_minter, y_token_addr) = create_token(&h.env, &token_admin);
+    y_minter.mint(&h.provider, &10_000_000);
+
+    // Re-initialize a fresh vault configured with MockYieldVault
+    let yv_cid = h.env.register(mock_yield::MockYieldVault, ());
+    let yv = mock_yield::MockYieldVaultClient::new(&h.env, &yv_cid);
+    yv.init(&y_token_addr);
+
+    let vault_cid = h.env.register(SlaVaultContract, ());
+    let vault = SlaVaultContractClient::new(&h.env, &vault_cid);
+    vault.initialize(
+        &h.admin,
+        &y_token_addr,
+        &h.treasury,
+        &h.registry.address,
+        &100,
+        &h.domain,
+    );
+    vault.set_yield_vault(&Some(yv_cid.clone()));
+
+    let start = 1_700_000_000u64;
+    let end = start + 86_400;
+    let oracles = Vec::from_array(&h.env, [h.oracle_id]);
+    let sla_id = vault.create_sla(
+        &h.provider,
+        &h.sla_client,
+        &oracles,
+        &1,
+        &MetricType::CloudUptime,
+        &9_990,
+        &1_000, // 10%
+        &10_000_000,
+        &0,
+        &start,
+        &end,
+    );
+    assert_eq!(vault.get_sla(&sla_id).yield_shares, 10_000_000);
+
+    // Simulate 10% yield accrual (1_000_000) in the yield vault
+    y_minter.mint(&yv_cid, &1_000_000);
+    yv.accrue_yield(&1_000_000);
+    assert_eq!(vault.preview_sla_value(&sla_id), 11_000_000);
+
+    // 1 breach unit -> 1_000_000 rebate (990_000 client, 10_000 treasury)
+    h.env.ledger().with_mut(|l| l.timestamp = start + 500);
+    let att = sign_breach(&h.env, &h.signing_key, h.oracle_id, &h.domain, sla_id, 1, 9_800, 1, start + 500);
+    assert_eq!(vault.submit_breach_attestation(&att), 990_000);
+    assert_eq!(y_token.balance(&h.sla_client), 990_000);
+
+    // Release remaining collateral + accrued yield to provider
+    h.env.ledger().with_mut(|l| l.timestamp = end + 86_400);
+    let released = vault.release_collateral(&sla_id);
+    // Provider gets remaining principal (9M) + yield (~1M) = ~10M
+    assert!(released >= 9_999_999 && released <= 10_000_000);
+    assert_eq!(y_token.balance(&h.provider), released);
+}
+
+#[test]
+fn test_composable_downstream_contract_integration() {
+    let h = setup();
+    let factoring_cid = h.env.register(mock_factoring::MockFactoringProtocol, ());
+    let factoring = mock_factoring::MockFactoringProtocolClient::new(&h.env, &factoring_cid);
+
+    let start = 1_700_000_000u64;
+    let end = start + 86_400;
+    let oracles = Vec::from_array(&h.env, [h.oracle_id]);
+
+    // Downstream factoring contract acts as the SLA beneficiary (client)
+    let sla_id = h.client.create_sla(
+        &h.provider,
+        &factoring_cid,
+        &oracles,
+        &1,
+        &MetricType::CloudUptime,
+        &9_990,
+        &500,
+        &10_000_000,
+        &0,
+        &start,
+        &end,
+    );
+
+    let (healthy, avail) = factoring.check_invoice_backing(&h.client.address, &sla_id);
+    assert!(healthy);
+    assert_eq!(avail, 10_000_000);
+
+    h.env.ledger().with_mut(|l| l.timestamp = start + 100);
+    let att = sign_breach(&h.env, &h.signing_key, h.oracle_id, &h.domain, sla_id, 1, 9_800, 1, start + 100);
+    h.client.submit_breach_attestation(&att);
+
+    // Downstream contract directly received the Soroban-to-Soroban USDC payout
+    assert_eq!(h.token.balance(&factoring_cid), 495_000);
+    let (_, avail_after) = factoring.check_invoice_backing(&h.client.address, &sla_id);
+    assert_eq!(avail_after, 9_500_000);
+}

@@ -110,6 +110,12 @@ pub struct DisputeResolved {
     pub slashed_oracles: u32,
 }
 
+#[contractevent(topics = ["sla", "yield"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldVaultUpdated {
+    pub yield_vault: Option<Address>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_sla_created(
     env: &Env,
@@ -267,6 +273,13 @@ pub fn emit_dispute_resolved(
         sla_id,
         upheld,
         slashed_oracles,
+    }
+    .publish(env);
+}
+
+pub fn emit_yield_vault_updated(env: &Env, yield_vault: &Option<Address>) {
+    YieldVaultUpdated {
+        yield_vault: yield_vault.clone(),
     }
     .publish(env);
 }

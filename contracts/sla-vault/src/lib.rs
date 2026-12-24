@@ -12,10 +12,11 @@ pub use attestation::{encode_attestation_payload, ATTESTATION_MAGIC, ATTESTATION
 pub use errors::SlaError;
 pub use types::{
     BreachAttestation, Config, DataKey, MetricType, Oracle, OracleRegistryClient, OracleSignature,
-    PendingRebate, RebateStatus, SlaAgreement, SlaStatus,
+    PendingRebate, RebateStatus, SlaAgreement, SlaStatus, SlaSummary, YieldVaultClient,
 };
 
-use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, Vec};
+use soroban_sdk::auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation};
+use soroban_sdk::{contract, contractimpl, token, vec, Address, BytesN, Env, IntoVal, Symbol, Vec};
 
 const MAX_FEE_BPS: u32 = 500; // 5.00%
 const BPS_DENOMINATOR: i128 = 10_000;
@@ -57,6 +58,7 @@ impl SlaVaultContract {
             fee_bps,
             domain_id,
             paused: false,
+            yield_vault: None,
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().set(&DataKey::NextSlaId, &1u64);
@@ -119,7 +121,10 @@ impl SlaVaultContract {
         }
 
         let token_client = token::Client::new(&env, &config.token);
-        token_client.transfer(&provider, &env.current_contract_address(), &collateral);
+        let self_addr = env.current_contract_address();
+        token_client.transfer(&provider, &self_addr, &collateral);
+
+        let yield_shares = deposit_into_yield_vault(&env, &config, collateral);
 
         let sla_id: u64 = env.storage().instance().get(&DataKey::NextSlaId).unwrap_or(1);
         let sla = SlaAgreement {
@@ -134,6 +139,7 @@ impl SlaVaultContract {
             collateral,
             rebated: 0,
             pending_rebated: 0,
+            yield_shares,
             active_disputes: 0,
             dispute_window_secs,
             last_nonce: 0,
@@ -192,6 +198,11 @@ impl SlaVaultContract {
         let token_client = token::Client::new(&env, &config.token);
         token_client.transfer(&sla.provider, &env.current_contract_address(), &amount);
 
+        let new_shares = deposit_into_yield_vault(&env, &config, amount);
+        sla.yield_shares = sla
+            .yield_shares
+            .checked_add(new_shares)
+            .ok_or(SlaError::InvalidAmount)?;
         sla.collateral = sla
             .collateral
             .checked_add(amount)
@@ -301,7 +312,7 @@ impl SlaVaultContract {
         sla.last_nonce = attestation.nonce;
 
         if sla.dispute_window_secs == 0 {
-            disburse_rebate_tokens(&env, &config, &sla.client, payout, fee);
+            disburse_rebate_tokens(&env, &config, &mut sla, rebate, payout, fee);
             sla.rebated += rebate;
             env.storage().persistent().set(&key, &sla);
             extend_persistent(&env, &key);
@@ -389,7 +400,7 @@ impl SlaVaultContract {
             .get(&skey)
             .ok_or(SlaError::SlaNotFound)?;
 
-        disburse_rebate_tokens(&env, &config, &pending.client, pending.payout, pending.fee);
+        disburse_rebate_tokens(&env, &config, &mut sla, pending.rebate, pending.payout, pending.fee);
 
         sla.pending_rebated -= pending.rebate;
         sla.rebated += pending.rebate;
@@ -495,7 +506,7 @@ impl SlaVaultContract {
 
         let mut slashed_count: u32 = 0;
         if uphold_rebate {
-            disburse_rebate_tokens(&env, &config, &pending.client, pending.payout, pending.fee);
+            disburse_rebate_tokens(&env, &config, &mut sla, pending.rebate, pending.payout, pending.fee);
             sla.rebated += pending.rebate;
             pending.status = RebateStatus::Finalized;
             events::emit_rebate_disbursed(
@@ -558,11 +569,7 @@ impl SlaVaultContract {
             return Err(SlaError::SlaAlreadyStarted);
         }
 
-        let refund = sla.collateral;
-        if refund > 0 {
-            let token_client = token::Client::new(&env, &config.token);
-            token_client.transfer(&env.current_contract_address(), &sla.provider, &refund);
-        }
+        let refund = release_remaining_funds(&env, &config, &mut sla);
 
         sla.status = SlaStatus::Cancelled;
         env.storage().persistent().set(&key, &sla);
@@ -594,15 +601,7 @@ impl SlaVaultContract {
             return Err(SlaError::PendingRebatesExist);
         }
 
-        let release_amount = sla.collateral - sla.rebated;
-        if release_amount > 0 {
-            let token_client = token::Client::new(&env, &config.token);
-            token_client.transfer(
-                &env.current_contract_address(),
-                &sla.provider,
-                &release_amount,
-            );
-        }
+        let release_amount = release_remaining_funds(&env, &config, &mut sla);
 
         sla.status = SlaStatus::Settled;
         env.storage().persistent().set(&key, &sla);
@@ -643,6 +642,16 @@ impl SlaVaultContract {
             config.fee_bps,
             &config.oracle_registry,
         );
+        Ok(())
+    }
+
+    pub fn set_yield_vault(env: Env, yield_vault: Option<Address>) -> Result<(), SlaError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+        config.yield_vault = yield_vault.clone();
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+        events::emit_yield_vault_updated(&env, &yield_vault);
         Ok(())
     }
 
@@ -715,22 +724,126 @@ impl SlaVaultContract {
             .unwrap_or(1);
         next_id.saturating_sub(1)
     }
+
+    /// Lightweight summary for downstream DeFi, factoring, or insurance contracts.
+    pub fn get_sla_summary(env: Env, sla_id: u64) -> Result<SlaSummary, SlaError> {
+        let sla = Self::get_sla(env, sla_id)?;
+        let available_collateral = sla.collateral - sla.rebated - sla.pending_rebated;
+        Ok(SlaSummary {
+            id: sla.id,
+            provider: sla.provider,
+            client: sla.client,
+            status: sla.status,
+            collateral: sla.collateral,
+            rebated: sla.rebated,
+            pending_rebated: sla.pending_rebated,
+            available_collateral,
+            yield_shares: sla.yield_shares,
+            active_disputes: sla.active_disputes,
+            quorum: sla.quorum,
+            start_time: sla.start_time,
+            end_time: sla.end_time,
+        })
+    }
+
+    /// Composable health check for downstream protocols verifying SLA backing.
+    pub fn is_sla_healthy(env: Env, sla_id: u64) -> bool {
+        let key = DataKey::Sla(sla_id);
+        let Some(sla) = env.storage().persistent().get::<_, SlaAgreement>(&key) else {
+            return false;
+        };
+        let available = sla.collateral - sla.rebated - sla.pending_rebated;
+        sla.status == SlaStatus::Active
+            && available > 0
+            && sla.active_disputes == 0
+            && env.ledger().timestamp() <= sla.end_time
+    }
+
+    /// Returns current underlying value of the SLA's locked collateral (including accrued yield).
+    pub fn preview_sla_value(env: Env, sla_id: u64) -> Result<i128, SlaError> {
+        let config = read_config(&env)?;
+        let sla = Self::get_sla(env.clone(), sla_id)?;
+        if sla.yield_shares > 0 {
+            if let Some(yv_addr) = config.yield_vault {
+                let yv = YieldVaultClient::new(&env, &yv_addr);
+                return Ok(yv.preview_redeem(&sla.yield_shares));
+            }
+        }
+        Ok(sla.collateral - sla.rebated)
+    }
+}
+
+fn deposit_into_yield_vault(env: &Env, config: &Config, amount: i128) -> i128 {
+    let Some(yv_addr) = &config.yield_vault else {
+        return 0;
+    };
+    if amount <= 0 {
+        return 0;
+    }
+    let self_addr = env.current_contract_address();
+    env.authorize_as_current_contract(vec![
+        env,
+        InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: config.token.clone(),
+                fn_name: Symbol::new(env, "transfer"),
+                args: (self_addr.clone(), yv_addr.clone(), amount).into_val(env),
+            },
+            sub_invocations: vec![env],
+        }),
+    ]);
+    let yv = YieldVaultClient::new(env, yv_addr);
+    yv.deposit(&self_addr, &amount)
+}
+
+fn release_remaining_funds(env: &Env, config: &Config, sla: &mut SlaAgreement) -> i128 {
+    if sla.yield_shares > 0 {
+        if let Some(yv_addr) = &config.yield_vault {
+            let yv = YieldVaultClient::new(env, yv_addr);
+            let shares = sla.yield_shares;
+            sla.yield_shares = 0;
+            return yv.withdraw(&sla.provider, &shares);
+        }
+    }
+    let release_amount = sla.collateral - sla.rebated;
+    if release_amount > 0 {
+        let token_client = token::Client::new(env, &config.token);
+        token_client.transfer(&env.current_contract_address(), &sla.provider, &release_amount);
+    }
+    release_amount
 }
 
 fn disburse_rebate_tokens(
     env: &Env,
     config: &Config,
-    client: &Address,
+    sla: &mut SlaAgreement,
+    rebate: i128,
     payout: i128,
     fee: i128,
 ) {
+    let self_addr = env.current_contract_address();
+    if sla.yield_shares > 0 {
+        if let Some(yv_addr) = &config.yield_vault {
+            let yv = YieldVaultClient::new(env, yv_addr);
+            let total_value = yv.preview_redeem(&sla.yield_shares);
+            if total_value > 0 {
+                let mut shares_needed = (rebate * sla.yield_shares + total_value - 1) / total_value;
+                if shares_needed > sla.yield_shares {
+                    shares_needed = sla.yield_shares;
+                }
+                if shares_needed > 0 {
+                    sla.yield_shares -= shares_needed;
+                    let _ = yv.withdraw(&self_addr, &shares_needed);
+                }
+            }
+        }
+    }
     let token_client = token::Client::new(env, &config.token);
-    let contract_addr = env.current_contract_address();
     if payout > 0 {
-        token_client.transfer(&contract_addr, client, &payout);
+        token_client.transfer(&self_addr, &sla.client, &payout);
     }
     if fee > 0 {
-        token_client.transfer(&contract_addr, &config.treasury, &fee);
+        token_client.transfer(&self_addr, &config.treasury, &fee);
     }
 }
 

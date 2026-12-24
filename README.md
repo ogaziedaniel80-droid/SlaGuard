@@ -38,11 +38,16 @@ stateDiagram-v2
 ```
 
 ### Contract Capabilities
-- **`oracle-registry`**: `initialize`, `register_oracle`, `rotate_pubkey`, `set_oracle_status`, `get_oracle`, `is_active`, `oracle_count`
+- **`oracle-registry`**:
+  - `initialize`, `register_oracle`, `rotate_pubkey`, `set_oracle_status`, `get_oracle`, `is_active`, `oracle_count`
+  - **Staking & Slashing**: `configure_staking`, `stake_oracle`, `unstake_oracle`, `slash_oracle`, `set_authorized_slasher`, `has_sufficient_stake`
 - **`sla-vault`**:
-  - Enforces live `oracle-registry` status and pubkey lookup on `create_sla` and `submit_breach_attestation` (key rotations and deactivations apply immediately).
-  - Validates `attested_at <= ledger.timestamp()`, `observed_value` against `metric_type` & `threshold_bps`, and non-exhausted collateral.
-  - Supports `cancel_sla` prior to `start_time` and admin controls (`update_config`, `set_admin`, `set_paused`, `upgrade`).
+  - **M-of-N Oracle Quorums**: `create_sla` accepts up to 5 `oracle_ids` and a `quorum` threshold; `submit_breach_attestation` verifies `quorum` distinct active oracle Ed25519 signatures over the canonical 80-byte payload.
+  - **Dispute & Slashing Window**: Optional `dispute_window_secs` queues rebates into `PendingRebate` (`finalize_rebate`, `challenge_rebate`, `resolve_dispute`), enabling provider challenges and automatic oracle slashing in `oracle-registry`.
+  - **Yield-Bearing Collateral Adapter**: Optional `yield_vault` (`set_yield_vault`, `YieldVaultInterface`) deploys locked collateral into a Soroban yield vault and returns accrued yield + remaining principal to the provider on `release_collateral`.
+  - **Composable Ecosystem Queries**: `get_sla_summary`, `is_sla_healthy`, and `preview_sla_value` allow downstream DeFi, factoring, or insurance contracts to verify SLA backing on-chain.
+  - **Extensible Metrics**: `CloudUptime`, `FreightDelivery`, `ColdChainTemp`, `CustomBelow`, and `CustomAbove`.
+  - Admin controls: `cancel_sla`, `update_config`, `set_admin`, `set_paused`, `upgrade`.
 
 ---
 
@@ -120,8 +125,9 @@ pnpm dev:web
 
 ### 4. API Endpoints & Environment Variables
 - **REST & Sandbox**: `/api/health`, `/api/stats`, `/api/oracles`, `/api/slas`, `/api/slas/:id/{topup,attest,simulate-breach,release,cancel}`, `/api/telemetry/ingest`, `/api/rebates`, `/api/events`
-- **Soroban Transaction Builders**: `/api/tx/{create-sla,topup,release,cancel,register-oracle,submit-breach}` (returns unsigned XDR for Freighter signing) and `/api/tx/submit` (broadcasts signed XDR & triggers indexer poll).
-- **Environment**: Copy `.env.example` to `.env` for local overrides. Key variables include `RELAYER_SECRET_KEY`, `ORACLE_PRIVATE_KEY`, `API_KEY`, `CORS_ORIGIN`, `SEED_DEMO`, `ENABLE_DEMO_ENDPOINTS`, and `INDEXER_START_LEDGER`.
+- **Production Telemetry & ERP Adapters**: `/api/adapters/prometheus/probe`, `/api/adapters/datadog/probe`, `/api/adapters/webhook/:slaId` (HMAC-SHA256 verified), `/api/adapters/erp/dispatch` (signed credit-note webhooks)
+- **Soroban Transaction Builders**: `/api/tx/{create-sla,topup,release,cancel,register-oracle,submit-breach,finalize-rebate,challenge-rebate,stake-oracle}` (returns unsigned XDR for Freighter signing) and `/api/tx/submit` (broadcasts signed XDR & triggers indexer poll).
+- **Mainnet Deployment**: Use `scripts/deploy-mainnet.sh` with Circle USDC SAC (`CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75`) and oracle staking configured.
 
 ### 5. Docker Compose (Production)
 ```bash
@@ -139,10 +145,11 @@ docker compose up --build -d
 - [x] Fastify API gateway with `/api/tx/*` unsigned XDR builders, relayer submission, and telemetry ingest worker
 - [x] React 19 dashboard with Freighter wallet signing, oracle management, and rebate explorer
 
-### Phase 2 — Multi-Oracle Quorum & Telemetry Adapters
-- [ ] M-of-N threshold oracle quorum support in `sla-vault` to eliminate single-oracle trust
-- [ ] Native adapters for Prometheus/Datadog (cloud uptime), MQTT/LoRaWAN (cold-chain IoT), and carrier webhooks (freight)
-- [ ] Automated dispute / challenge window before high-value rebate disbursement
+### Phase 2 — Multi-Oracle Quorum, Yield & Telemetry Adapters (Completed)
+- [x] M-of-N threshold oracle quorum support in `sla-vault` and oracle staking/slashing in `oracle-registry`
+- [x] Automated dispute / challenge window (`finalize_rebate`, `challenge_rebate`, `resolve_dispute`)
+- [x] Yield-bearing collateral adapter (`YieldVaultInterface`) and composable `get_sla_summary` / `is_sla_healthy` queries
+- [x] Native adapters for Prometheus, Datadog, HMAC-SHA256 IoT/carrier webhooks, and ERP credit-note dispatch
 
 ### Phase 3 — Mainnet USDC Launch & Security Audit
 - [ ] External smart contract security audit and formal verification of rebate/collateral invariants

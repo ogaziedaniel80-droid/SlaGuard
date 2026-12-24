@@ -18,12 +18,14 @@ interface CreateSlaFormProps {
 }
 
 const DEFAULT_THRESHOLD_BY_METRIC: Record<
-  "CloudUptime" | "ColdChainTemp" | "FreightDelivery",
+  "CloudUptime" | "ColdChainTemp" | "FreightDelivery" | "CustomBelow" | "CustomAbove",
   { bps: string; label: string }
 > = {
   CloudUptime: { bps: "9990", label: ">= 99.90% uptime" },
   ColdChainTemp: { bps: "800", label: "<= 8.0°C continuous" },
   FreightDelivery: { bps: "2400", label: "<= 24h port clearance" },
+  CustomBelow: { bps: "1000", label: ">= 1000 (min threshold)" },
+  CustomAbove: { bps: "250", label: "<= 250ms p99 latency" },
 };
 
 export function CreateSlaForm({
@@ -38,7 +40,7 @@ export function CreateSlaForm({
   const [client, setClient] = useState(DEMO_CLIENT_ADDRESS);
   const [oracleId, setOracleId] = useState(oracles[0]?.id ?? 1);
   const [metricType, setMetricType] = useState<
-    "CloudUptime" | "FreightDelivery" | "ColdChainTemp"
+    "CloudUptime" | "FreightDelivery" | "ColdChainTemp" | "CustomBelow" | "CustomAbove"
   >("CloudUptime");
   const [thresholdLabel, setThresholdLabel] = useState(">= 99.90% uptime");
   const [thresholdBps, setThresholdBps] = useState("9990");
@@ -168,6 +170,8 @@ export function CreateSlaForm({
             <option value="CloudUptime">CloudUptime</option>
             <option value="ColdChainTemp">ColdChainTemp</option>
             <option value="FreightDelivery">FreightDelivery</option>
+            <option value="CustomBelow">CustomBelow (Min Threshold)</option>
+            <option value="CustomAbove">CustomAbove (Max Threshold)</option>
           </select>
         </div>
         <div>

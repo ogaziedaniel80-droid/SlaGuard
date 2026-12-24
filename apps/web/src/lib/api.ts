@@ -15,7 +15,7 @@ export interface SlaAgreement {
   client: string;
   oracle_id: number;
   oracle_pubkey: string;
-  metric_type: "CloudUptime" | "FreightDelivery" | "ColdChainTemp";
+  metric_type: "CloudUptime" | "FreightDelivery" | "ColdChainTemp" | "CustomBelow" | "CustomAbove";
   threshold_label: string;
   threshold_bps: number;
   rebate_bps_per_unit: number;
@@ -147,7 +147,7 @@ export const api = {
     provider: string;
     client: string;
     oracleId: number;
-    metricType: "CloudUptime" | "FreightDelivery" | "ColdChainTemp";
+    metricType: "CloudUptime" | "FreightDelivery" | "ColdChainTemp" | "CustomBelow" | "CustomAbove";
     thresholdLabel: string;
     thresholdBps: number;
     rebateBpsPerUnit: number;
@@ -214,7 +214,7 @@ export const api = {
     provider: string;
     client: string;
     oracleId: number;
-    metricType: "CloudUptime" | "FreightDelivery" | "ColdChainTemp";
+    metricType: "CloudUptime" | "FreightDelivery" | "ColdChainTemp" | "CustomBelow" | "CustomAbove";
     thresholdBps: number;
     rebateBpsPerUnit: number;
     collateralStroops: string;
